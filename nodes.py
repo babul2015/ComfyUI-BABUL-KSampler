@@ -66,7 +66,7 @@ class BabulKSampler(io.ComfyNode):
                             ),
                             io.Float.Input(
                                 "active_sigma_max",
-                                default=1.00,
+                                default=0.95,
                                 min=0.20,
                                 max=1.00,
                                 step=0.05,
@@ -74,7 +74,7 @@ class BabulKSampler(io.ComfyNode):
                             ),
                             io.Float.Input(
                                 "micro_noise",
-                                default=0.00,
+                                default=0.05,
                                 min=0.00,
                                 max=0.30,
                                 step=0.01,
@@ -82,7 +82,7 @@ class BabulKSampler(io.ComfyNode):
                             ),
                             io.Float.Input(
                                 "detail_sigma_shift",
-                                default=0.00,
+                                default=0.05,
                                 min=-0.20,
                                 max=0.20,
                                 step=0.01,
