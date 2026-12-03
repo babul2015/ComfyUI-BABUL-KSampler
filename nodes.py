@@ -58,7 +58,7 @@ class BabulKSampler(io.ComfyNode):
                             ),
                             io.Float.Input(
                                 "turbo_lookahead",
-                                default=0.06,
+                                default=0.08,
                                 min=-0.20,
                                 max=0.30,
                                 step=0.02,
