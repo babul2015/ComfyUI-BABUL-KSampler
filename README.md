@@ -2,6 +2,15 @@
 
 An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to improve typography accuracy, fine texture sharpness, and color/contrast stability across both **CFG=1.0 Turbo/Flow** models (`MOSS-Image Turbo`, `Flux`, etc.) and **CFG>1.0** guided models (`SDXL`, `SD1.5`, `Pony`, `SD3.5`, video models).
 
+## Visual Comparison (MOSS-Image Turbo · CFG 1.0, 12 Steps)
+
+| Built-in KSampler | BABUL KSampler (`turbo_cfg1`) |
+| <img width="459" height="192" alt="{49AFE91B-72A3-410E-BB8F-EB3A07FD7CD4}" src="https://github.com/user-attachments/assets/776ed6aa-a007-483a-8502-7e5899e308eb" />
+ | <img width="381" height="202" alt="{C2DF6FCF-90B9-40F6-838F-27DB2AAE3E55}" src="https://github.com/user-attachments/assets/f8fb4ee1-b0a6-45a9-bc38-be75295f3214" /> |
+|ComfyUI-BABUL-KSampler| ComfyUI-KSampler |
+| *Garbled text ("MNISA"), softer textures* | *Clean "NVIDIA" text & sharper details* |
+
+
 ## Features
 
 - **`turbo_cfg1` Mode (for `cfg = 1.0` single-pass models):**
