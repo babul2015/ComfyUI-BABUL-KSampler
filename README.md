@@ -46,3 +46,13 @@ git clone https://github.com/babul2015/ComfyUI-BABUL-KSampler.git
 - **Sampler Behavior:** Step-to-step state (`turbo_lookahead` and `ema_beta`) tracks changes in `sigma`. Single-evaluation-per-step samplers (`euler`, `dpmpp_2m`, `lcm`, `er_sde`) map 1:1 to steps; multi-evaluation samplers (`heun`, `dpm_2`, `dpmpp_2s_ancestral`) will also treat intermediate evaluations as state transitions.
 - **`detail_sigma_shift`:** Scales the model's `timestep`/`sigma` argument inside `model_function_wrapper`, which shifts both conditioning sigma and effective step amplitude in mid-steps (`0.00` leaves the model wrapper unattached).
 - **Upscaling:** Keep `BabulKSampler` modular—use `LatentUpscaleBy` or `VAEDecode -> ImageUpscaleWithModel -> VAEEncode` followed by a second `BabulKSampler` (`denoise = 0.35–0.45`) for second-pass refinement.
+
+## Recommended Settings by Style
+
+- **Photorealism & Typography (`MOSS-Image Turbo`, `Flux`, realistic `SDXL`):**
+  - **`turbo_cfg1`:** `turbo_fft_boost = 1.05–1.08`, `turbo_lookahead = 0.06–0.08`, `active_sigma_max = 1.00`. For extra skin pores or fabric texture on overly smooth renders, try `micro_noise = 0.03–0.05` and `detail_sigma_shift = 0.04`.
+  - **`cfg_guided`:** Default presets work well (`ols_alpha = 0.50`, `orthogonal_eta = 0.50`, `fft_detail_boost = 1.15`, `rescale_phi = 0.35`).
+
+- **2D Anime, Cel-Shaded & Flat Vector Art:**
+  - Clean line-art and flat-shaded styles rely on smooth, uniform color fills—strong high-frequency boosting or noise injection can add unwanted grain near edges.
+  - **Recommended:** Keep `micro_noise = 0.00` and `detail_sigma_shift = 0.00`, reduce `turbo_fft_boost` to `1.00–1.02` (or in `cfg_guided`, set `fft_detail_boost = 1.00–1.05` while keeping `orthogonal_eta = 0.60–0.75` and `rescale_phi = 0.25` to prevent oversaturation), **or simply switch `babul_math` to `off`** for 100% built-in `KSampler` behavior.
