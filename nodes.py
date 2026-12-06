@@ -1,4 +1,5 @@
 import math
+from typing import Optional
 import torch
 import nodes
 import comfy.samplers
@@ -16,7 +17,8 @@ class BabulKSampler(io.ComfyNode):
             description=(
                 "Enhanced ComfyUI V3 KSampler featuring Band-Pass 2D FFT detail boosting, "
                 "noise-space OLS scaling, sigma-windowed EMA, orthogonal CFG projection, "
-                "mean-preserving RescaleCFG, trajectory extrapolation, micro_noise, and detail_sigma_shift."
+                "mean-preserving RescaleCFG, trajectory extrapolation, micro_noise, detail_sigma_shift, "
+                "and optional latent inpainting mask."
             ),
             inputs=[
                 io.Model.Input("model"),
@@ -42,6 +44,17 @@ class BabulKSampler(io.ComfyNode):
                 io.Conditioning.Input("positive"),
                 io.Conditioning.Input("negative"),
                 io.Latent.Input("latent_image"),
+                io.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="Optional latent denoise mask (white=1.0 edits masked area, black=0.0 preserves original latent).",
+                ),
+                io.Boolean.Input(
+                    "invert_mask",
+                    default=False,
+                    optional=True,
+                    tooltip="Invert the connected mask so everything outside the white region is denoised instead.",
+                ),
                 io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
 
                 io.DynamicCombo.Input(
@@ -163,6 +176,47 @@ class BabulKSampler(io.ComfyNode):
                 io.Latent.Output(display_name="LATENT"),
             ],
         )
+
+    @classmethod
+    def _prepare_latent_with_mask(
+        cls,
+        latent_image: dict,
+        mask: Optional[torch.Tensor],
+        invert_mask: bool,
+    ) -> dict:
+        if mask is None:
+            return latent_image
+
+        latent = latent_image.copy()
+        samples = latent["samples"]
+        m = mask.float()
+
+        if samples.ndim == 5:
+            # 5D video latent: [B, C, T, H, W]
+            if m.ndim == 2:
+                m = m.unsqueeze(0).unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 3:
+                if samples.shape[0] == 1 and m.shape[0] == samples.shape[2]:
+                    m = m.unsqueeze(0).unsqueeze(0)
+                else:
+                    m = m.unsqueeze(1).unsqueeze(1)
+            elif m.ndim == 4:
+                m = m[:, :1].unsqueeze(2)
+        else:
+            # 4D image latent: [B, C, H, W]
+            if m.ndim == 2:
+                m = m.unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 3:
+                m = m.unsqueeze(1)
+            elif m.ndim == 4:
+                m = m[:, :1, :, :]
+
+        m = torch.clamp(m, 0.0, 1.0)
+        if invert_mask:
+            m = 1.0 - m
+
+        latent["noise_mask"] = m
+        return latent
 
     @classmethod
     def _patch_babul_math(cls, model, babul_math: dict, seed: int):
@@ -508,8 +562,11 @@ class BabulKSampler(io.ComfyNode):
         latent_image,
         denoise: float,
         babul_math: dict,
+        mask: Optional[torch.Tensor] = None,
+        invert_mask: bool = False,
     ) -> io.NodeOutput:
         patched_model = cls._patch_babul_math(model, babul_math, seed)
+        prepared_latent = cls._prepare_latent_with_mask(latent_image, mask, invert_mask)
 
         out_latent = nodes.common_ksampler(
             patched_model,
@@ -520,7 +577,7 @@ class BabulKSampler(io.ComfyNode):
             scheduler,
             positive,
             negative,
-            latent_image,
+            prepared_latent,
             denoise=denoise,
         )[0]
 
