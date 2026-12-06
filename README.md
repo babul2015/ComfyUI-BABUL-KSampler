@@ -9,8 +9,10 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
 | <img width="381" height="202" alt="{C2DF6FCF-90B9-40F6-838F-27DB2AAE3E55}" src="https://github.com/user-attachments/assets/f8fb4ee1-b0a6-45a9-bc38-be75295f3214" /> | <img width="459" height="192" alt="{49AFE91B-72A3-410E-BB8F-EB3A07FD7CD4}" src="https://github.com/user-attachments/assets/776ed6aa-a007-483a-8502-7e5899e308eb" /> |
 | *Garbled text ("MNISA"), softer textures* | *Clean "NVIDIA" text & sharper details* |
 
-<img width="408" height="503" alt="{8EC6BF15-1FB1-496C-AC31-5A9A691FA2DF}" src="https://github.com/user-attachments/assets/b2e01409-d35b-4918-89d9-c1d045997926" />  <img width="360" height="504" alt="{B979FE85-DF6E-44F4-B430-2EBB8BBD8047}" src="https://github.com/user-attachments/assets/4232f31c-b739-4511-bdbe-6bf754a884e8" /> <img width="326" height="519" alt="{192CBF76-6BE6-4F6E-AD90-7104D78D04D5}" src="https://github.com/user-attachments/assets/38b75af1-c5d3-4bbc-96a3-66c08816971c" />
-
+| `BABUL KSampler` | `BABUL KSampler (Mask)` — Mask Connected | `BABUL KSampler (Mask)` — Unconnected |
+| :---: | :---: | :---: |
+| ![BABUL KSampler](https://github.com/user-attachments/assets/b2e01409-d35b-4918-89d9-c1d045997926) | ![BABUL KSampler Mask Connected](https://github.com/user-attachments/assets/4232f31c-b739-4511-bdbe-6bf754a884e8) | ![BABUL KSampler Mask Unconnected](https://github.com/user-attachments/assets/38b75af1-c5d3-4bbc-96a3-66c08816971c) |
+| *Standard node without mask clutter* | *`invert_mask` appears when wired* | *`invert_mask` stays hidden until wired* |
 
 ## Features
 
