@@ -2,6 +2,8 @@ from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
 from .nodes import BabulKSampler
 
+WEB_DIRECTORY = "./web"
+
 
 class BabulExtension(ComfyExtension):
     @override
