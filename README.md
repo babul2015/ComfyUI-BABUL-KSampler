@@ -29,15 +29,9 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
 - **`off` Mode:**
   - Bypasses all patching and runs identically to ComfyUI's built-in `KSampler` for exact A/B comparisons.
  
-## What's New in v2.0.0
-
-### New Node: `BABUL KSampler (Mask)`
-Added a dedicated masked / inpainting variant alongside the original `BABUL KSampler` so existing workflows remain 100% untouched and clutter-free.
-
-- **Latent Masking (`mask`):** Connects directly to any standard ComfyUI `MASK` output (`LoadImage`, MaskEditor, `SAM2`, etc.) to denoise only the masked region (`white = 1.0`) while leaving unmasked areas untouched (`black = 0.0`).
-- **Dynamic UI (`invert_mask`):** Powered by `web/babul_ksampler.js` (`WEB_DIRECTORY`), the `invert_mask` toggle stays hidden until a `MASK` wire is connected and automatically disappears when disconnected.
-- **4D & 5D Latent Support:** Handles both standard 4D image latents and 5D video latents cleanly without mutating upstream latent dictionaries.
-- **1:1 Vanilla Guarantee:** The original `BABUL KSampler` and `babul_math = off` mode remain bit-for-bit aligned with ComfyUI's built-in `KSampler` bypass.
+### Available Nodes
+- **`BABUL KSampler`:** Clean, mask-free sampler node (100% backward-compatible with existing workflows).
+- **`BABUL KSampler (Mask)`:** Adds an optional `mask` input for latent inpainting (supports both 4D images and 5D video latents) and a smart **`invert_mask`** toggle that dynamically appears only when a mask cable is connected.
 
 ## Installation
 
