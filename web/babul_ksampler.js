@@ -1,9 +1,9 @@
 import { app } from "../../scripts/app.js";
 
-const TARGET_NODE_ID = "BabulKSampler";
+const TARGET_NODE_IDS = new Set(["BabulKSamplerMask", "BabulWhiteBalance"]);
 
 function isTargetNode(node) {
-    return node?.comfyClass === TARGET_NODE_ID || node?.type === TARGET_NODE_ID;
+    return TARGET_NODE_IDS.has(node?.comfyClass) || TARGET_NODE_IDS.has(node?.type);
 }
 
 function hasMaskLink(node) {
