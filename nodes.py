@@ -1,663 +1,1274 @@
+"""BABUL nodes for ComfyUI (V3 API).
+
+Nodes
+-----
+* BABUL KSampler         - KSampler with optional x0-space / CFG-space detail math.
+* BABUL KSampler (Mask)  - same, with an optional latent denoise mask.
+* BABUL White Balance    - Bradford white balance + OKLab vibrance / saturation.
+
+Credits / inspirations: Bjorn Ottosson (OKLab), Bradford chromatic adaptation,
+Kim et al. Planckian-locus approximation, APG (adaptive projected guidance),
+CFG-Zero* (optimal uncond scaling), Detail Daemon (sigma shifting idea).
+"""
+
+import logging
 import math
-from typing import Optional
+from typing import Any, Optional, Union
+
 import torch
-import nodes
-import comfy.samplers
+import torch.nn.functional as F
+
 import comfy.model_sampling
+import comfy.samplers
+import nodes
 from comfy_api.latest import io
 
+# FIX: Add explicit module metadata for GitHub release hygiene.
+__version__ = "2.1.0"
+__author__ = "babul2015"
+__license__ = "MIT"
 
-class BabulKSampler(io.ComfyNode):
-    @classmethod
-    def _babul_math_input(cls) -> io.DynamicCombo.Input:
-        return io.DynamicCombo.Input(
-            "babul_math",
-            options=[
-                io.DynamicCombo.Option("turbo_cfg1", [
-                    io.Float.Input(
-                        "turbo_fft_boost",
-                        default=1.06,
-                        min=0.90,
-                        max=1.30,
-                        step=0.01,
-                        tooltip="Band-Pass 2D FFT high-frequency detail boost in latent space (1.00 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "turbo_lookahead",
-                        default=0.08,
-                        min=-0.20,
-                        max=0.30,
-                        step=0.02,
-                        tooltip="x0 trajectory extrapolation using consecutive step differences (0.00 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "active_sigma_max",
-                        default=0.95,
-                        min=0.20,
-                        max=1.00,
-                        step=0.05,
-                        tooltip="Upper progress threshold where corrections begin (0.90-1.00 recommended for crisp text & details).",
-                    ),
-                    io.Float.Input(
-                        "micro_noise",
-                        default=0.05,
-                        min=0.00,
-                        max=0.30,
-                        step=0.01,
-                        tooltip="Deterministic mid-step texture entropy; automatically disabled on the final step (0.00 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "detail_sigma_shift",
-                        default=0.05,
-                        min=-0.20,
-                        max=0.20,
-                        step=0.01,
-                        tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
-                    ),
-                ]),
-                io.DynamicCombo.Option("cfg_guided", [
-                    io.Float.Input(
-                        "ols_alpha",
-                        default=0.50,
-                        min=0.0,
-                        max=1.0,
-                        step=0.05,
-                        tooltip="Least-squares (OLS) uncond scaling computed in noise/velocity space (0.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "ema_beta",
-                        default=0.20,
-                        min=0.0,
-                        max=0.80,
-                        step=0.05,
-                        tooltip="Step-windowed normalized EMA; linearly tapers from 25% to 5% remaining steps and disables below 5% (0.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "orthogonal_eta",
-                        default=0.50,
-                        min=0.0,
-                        max=1.0,
-                        step=0.05,
-                        tooltip="Dampens parallel guidance component to prevent oversaturation and color burn (1.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "fft_detail_boost",
-                        default=1.15,
-                        min=0.80,
-                        max=1.60,
-                        step=0.05,
-                        tooltip="Band-Pass 2D FFT boost applied to the guidance difference vector (1.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "rms_ratio",
-                        default=1.50,
-                        min=0.0,
-                        max=5.0,
-                        step=0.10,
-                        tooltip="Post-FFT relative RMS norm cap; channel-wise for Flow models, global for EPS/V-Pred (0.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "rescale_phi",
-                        default=0.35,
-                        min=0.0,
-                        max=1.0,
-                        step=0.05,
-                        tooltip="Mean-preserving RescaleCFG in denoised/x0 space (0.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "micro_noise",
-                        default=0.00,
-                        min=0.00,
-                        max=0.30,
-                        step=0.01,
-                        tooltip="Deterministic mid-step texture entropy applied before RescaleCFG (0.0 = neutral).",
-                    ),
-                    io.Float.Input(
-                        "detail_sigma_shift",
-                        default=0.00,
-                        min=-0.20,
-                        max=0.20,
-                        step=0.01,
-                        tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
-                    ),
-                ]),
-                io.DynamicCombo.Option("off", []),
-            ],
+log = logging.getLogger("BABUL")
+
+CATEGORY_SAMPLING = "BABUL/sampling"
+CATEGORY_IMAGE = "BABUL/image"
+
+# FIX: Replace scattered inline magic numbers with named module constants.
+_EPS = 1e-4
+_SIGMA_EPS = 1e-6
+_NORM_EPS = 1e-8
+_STD_EPS = 1e-6
+_FALLBACK_LAST_STEP_REM = 0.05
+
+_SEED_MASK_64 = 0xFFFFFFFFFFFFFFFF
+_RNG_SEED_MASK_31 = 0x7FFFFFFF
+_MICRO_NOISE_SIGMA_SCALE = 10000
+
+# Schedule & envelope constants
+_TURBO_RAMP_IN_WIDTH = 0.15
+_TURBO_RAMP_OUT_WIDTH = 0.10
+_TURBO_MIN_REM = 0.01
+
+_CFG_FFT_START_REM = 0.85
+_CFG_FFT_RAMP_IN = 0.15
+_CFG_FFT_RAMP_OUT = 0.10
+_CFG_EMA_END_REM = 0.05
+_CFG_EMA_RAMP_SPAN = 0.20
+
+_NOISE_REM_MIN = 0.15
+_NOISE_REM_MAX = 0.65
+_NOISE_REM_SPAN = 0.50
+_NOISE_AMP_SCALE = 0.12
+
+_SHIFT_REM_MIN = 0.10
+_SHIFT_REM_MAX = 0.85
+_SHIFT_REM_SPAN = 0.75
+_SHIFT_SCALE_MIN = 0.70
+_SHIFT_SCALE_MAX = 1.30
+
+# Band-pass FFT constants
+_FFT_RISE_WIDTH = 0.35
+_FFT_FALL_TOP = 1.15
+_FFT_FALL_WIDTH = 0.30
+_MAX_MASK_CACHE = 32
+
+# CFG guidance clamps
+_OLS_ALPHA_MIN = 0.25
+_OLS_ALPHA_MAX = 2.00
+_RESCALE_RATIO_MIN = 0.25
+_RESCALE_RATIO_MAX = 2.00
+
+# Color science / OKLab / Bradford constants
+_CCT_MIN = 1667.0
+_CCT_MAX = 25000.0
+_WB_REF_CCT = 6500.0
+_WB_DST_CCT_MIN = 2000.0
+_WB_DST_CCT_MAX = 24000.0
+_WB_MIRED_WARM_SLOPE = 1.10
+_WB_MIRED_COOL_SLOPE = 0.85
+_WB_TINT_DUV_MAX = 0.035
+_WB_TINT_FINITE_DIFF_K = 50.0
+_WB_LUM_RATIO_MIN = 0.50
+_WB_LUM_RATIO_MAX = 2.00
+_WB_HIGHLIGHT_KNEE = 0.85
+
+_OKLAB_SAT_POS_GAIN = 0.85
+_OKLAB_CHROMA_NORM_POS = 0.26
+_OKLAB_CHROMA_POW = 1.40
+_OKLAB_CHROMA_NORM_NEG = 0.28
+_OKLAB_VIB_POS_GAIN = 1.15
+_OKLAB_VIB_NEG_GAIN = 0.65
+_OKLAB_SHADOW_MIN_L = 0.05
+_OKLAB_SHADOW_SPAN_L = 0.12
+_OKLAB_SKIN_HUE_RAD = 0.78
+_OKLAB_SKIN_HUE_SIGMA = 0.40
+_OKLAB_SKIN_C_MIN = 0.01
+_OKLAB_SKIN_C_RISE = 0.03
+_OKLAB_SKIN_C_MAX = 0.20
+_OKLAB_SKIN_C_FALL = 0.07
+_OKLAB_TOTAL_SCALE_MAX = 3.00
+
+_MULTI_EVAL_SAMPLERS = frozenset({
+    "heun", "heunpp2",
+    "dpm_2", "dpm_2_ancestral",
+    "dpm_fast", "dpm_adaptive",
+    "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp",
+    "dpmpp_sde", "dpmpp_sde_gpu",
+    "seeds_2", "seeds_3",
+    "restart",
+})
+
+_SCHEDULE_FREE_SAMPLERS = frozenset({"dpm_fast", "dpm_adaptive"})
+
+# OPT: Cache static OKLab matrices per device to avoid repeated small H2D transfers.
+_OKLAB_MATRIX_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+# --------------------------------------------------------------------------- #
+# Schedule & FFT helpers
+# --------------------------------------------------------------------------- #
+class _ScheduleTracker:
+    """Maps the current sigma to remaining progress (1.0 first step -> 0.0 last step)."""
+
+    def __init__(self, is_flow: bool, sigma_max: float, use_schedule: bool = True) -> None:
+        self.is_flow = is_flow
+        self.sigma_max = max(float(sigma_max), _SIGMA_EPS)
+        self.use_schedule = use_schedule
+        self._start_norm: Optional[float] = None
+
+    def _sigma_norm(self, sigma: float) -> float:
+        if self.is_flow:
+            return min(1.0, max(0.0, sigma / self.sigma_max))
+        denom = max(math.atan(self.sigma_max), _SIGMA_EPS)
+        return min(1.0, max(0.0, math.atan(max(sigma, 0.0)) / denom))
+
+    def progress(
+        self, cur_sigma: float, transformer_options: Optional[dict[str, Any]]
+    ) -> tuple[float, bool, int]:
+        """Return ``(remaining_progress, is_last_step, step_index)``.
+
+        ``step_index`` is ``-1`` when no ``sample_sigmas`` schedule is available.
+        """
+        sample_sigmas = None
+        if self.use_schedule and transformer_options:
+            sample_sigmas = transformer_options.get("sample_sigmas", None)
+
+        if sample_sigmas is not None and len(sample_sigmas) >= 2:
+            active = sample_sigmas[:-1]
+            total = len(active)
+            idx = int((active.float() - cur_sigma).abs().argmin().item())
+            rem = 1.0 - idx / max(total - 1, 1)
+            return rem, idx >= total - 1, idx
+
+        norm = self._sigma_norm(cur_sigma)
+        if self._start_norm is None:
+            self._start_norm = max(norm, _SIGMA_EPS)
+        rem = min(1.0, max(0.0, norm / self._start_norm))
+        return rem, rem <= _FALLBACK_LAST_STEP_REM, -1
+
+
+class _BandPass:
+    """Band-pass 2D FFT gain with a bounded radial mask cache and CPU fallback."""
+
+    def __init__(self) -> None:
+        self._cache: dict[tuple[int, int, str, float], torch.Tensor] = {}
+
+    def _mask(self, h: int, w: int, device: torch.device, radius_start: float) -> torch.Tensor:
+        key = (h, w, str(device), radius_start)
+        mask = self._cache.get(key)
+        if mask is None:
+            # FIX: Bound radial mask cache size to avoid unbounded memory growth.
+            if len(self._cache) >= _MAX_MASK_CACHE:
+                self._cache.pop(next(iter(self._cache)))
+            cy, cx = h // 2, w // 2
+            yy = torch.arange(h, device=device, dtype=torch.float32).view(-1, 1) - cy
+            xx = torch.arange(w, device=device, dtype=torch.float32).view(1, -1) - cx
+            radius = torch.sqrt((yy / max(cy, 1)) ** 2 + (xx / max(cx, 1)) ** 2)
+            rise = torch.clamp((radius - radius_start) / _FFT_RISE_WIDTH, 0.0, 1.0)
+            fall = torch.clamp((_FFT_FALL_TOP - radius) / _FFT_FALL_WIDTH, 0.0, 1.0)
+            mask = rise * fall
+            self._cache[key] = mask
+        return mask
+
+    def _filter(self, tensor: torch.Tensor, boost: float, radius_start: float) -> torch.Tensor:
+        h, w = tensor.shape[-2], tensor.shape[-1]
+        gain = 1.0 + (boost - 1.0) * self._mask(h, w, tensor.device, radius_start)
+        freq = torch.fft.fftshift(torch.fft.fft2(tensor, norm="ortho"), dim=(-2, -1))
+        out = torch.fft.ifft2(torch.fft.ifftshift(freq * gain, dim=(-2, -1)), norm="ortho")
+        return out.real
+
+    def boost(self, tensor: torch.Tensor, boost: float, radius_start: float) -> torch.Tensor:
+        """Apply radial band-pass FFT amplification on the last two spatial dimensions."""
+        if abs(boost - 1.0) <= _EPS or tensor.ndim < 4:
+            return tensor
+        # OPT: Avoid redundant float32 cast/copy when tensor is already float32.
+        t_f32 = tensor if tensor.dtype == torch.float32 else tensor.float()
+        try:
+            return self._filter(t_f32, boost, radius_start)
+        except RuntimeError:
+            return self._filter(t_f32.cpu(), boost, radius_start).to(tensor.device)
+
+
+def _lock_channel_mean(orig: torch.Tensor, modified: torch.Tensor) -> torch.Tensor:
+    if orig.ndim < 4:
+        return modified
+    orig_mean = orig.mean(dim=(-2, -1), keepdim=True)
+    new_mean = modified.mean(dim=(-2, -1), keepdim=True)
+    return modified - new_mean + orig_mean
+
+
+def _spatial_std(t: torch.Tensor) -> torch.Tensor:
+    s = t.std(dim=(-2, -1), keepdim=True) if t.ndim >= 4 else t.std()
+    return s.clamp(min=_STD_EPS)
+
+
+# --------------------------------------------------------------------------- #
+# Model patches
+# --------------------------------------------------------------------------- #
+class _SigmaShiftWrapper:
+    """Detail-Daemon-like wrapper scaling model timestep/sigma during mid-steps."""
+
+    def __init__(self, shift: float, tracker: _ScheduleTracker, prev_wrapper: Any) -> None:
+        self.shift = shift
+        self.tracker = tracker
+        self.prev = prev_wrapper
+
+    def __call__(self, apply_model: Any, params: dict[str, Any]) -> Any:
+        t = params["timestep"]
+        cur_sigma = float(t.float().mean().item())
+        t_opts = params.get("c", {}).get("transformer_options", {})
+        rem, is_last, _ = self.tracker.progress(cur_sigma, t_opts)
+
+        if not is_last and _SHIFT_REM_MIN < rem < _SHIFT_REM_MAX:
+            phase = (rem - _SHIFT_REM_MIN) / _SHIFT_REM_SPAN
+            bell = math.sin(math.pi * phase) ** 2
+            scale = max(_SHIFT_SCALE_MIN, min(_SHIFT_SCALE_MAX, 1.0 - self.shift * bell))
+            params = dict(params)
+            params["timestep"] = t * scale
+
+        if self.prev is not None:
+            return self.prev(apply_model, params)
+        return apply_model(params["input"], params["timestep"], **params["c"])
+
+
+class _BabulGuidance:
+    """Post-CFG callable implementing ``turbo_cfg1`` and ``cfg_guided`` modes."""
+
+    def __init__(
+        self,
+        mode: str,
+        opts: dict[str, Any],
+        seed: int,
+        tracker: _ScheduleTracker,
+        is_flow: bool,
+        history_enabled: bool,
+    ) -> None:
+        self.mode = mode
+        self.o = opts
+        # FIX: Mask seed to 64-bit unsigned range for deterministic bitwise mixing.
+        self.seed = int(seed) & _SEED_MASK_64
+        self.tracker = tracker
+        self.is_flow = is_flow
+        self.history_ok = history_enabled
+        self.bandpass = _BandPass()
+        self.cur_x0: Optional[torch.Tensor] = None
+        self.prev_x0: Optional[torch.Tensor] = None
+        self.ema: Optional[torch.Tensor] = None
+        self.prev_ema: Optional[torch.Tensor] = None
+        self._last_idx: Optional[int] = None
+        self._last_sigma: Optional[float] = None
+
+    def _advance(self, step_idx: int, cur_sigma: float) -> bool:
+        """Return True when this model call starts a new sampler step."""
+        if step_idx >= 0:
+            if self._last_idx is not None and step_idx < self._last_idx and self.history_ok:
+                self.history_ok = False
+                log.warning("Sampler revisits earlier steps; disabling history based features.")
+            new = self._last_idx is None or step_idx != self._last_idx
+            self._last_idx = step_idx
+            return new
+        new = self._last_sigma is None or abs(cur_sigma - self._last_sigma) > _SIGMA_EPS
+        self._last_sigma = cur_sigma
+        return new
+
+    def _micro_noise(
+        self,
+        tensor: torch.Tensor,
+        ref_std: torch.Tensor,
+        rem: float,
+        is_last: bool,
+        amount: float,
+        cur_sigma: float,
+    ) -> torch.Tensor:
+        if amount <= 1e-5 or is_last or not (_NOISE_REM_MIN < rem < _NOISE_REM_MAX):
+            return tensor
+        envelope = math.sin(math.pi * (rem - _NOISE_REM_MIN) / _NOISE_REM_SPAN)
+        step_seed = (self.seed ^ int(round(cur_sigma * _MICRO_NOISE_SIGMA_SCALE))) & _RNG_SEED_MASK_31
+        gen = torch.Generator(device="cpu").manual_seed(step_seed)
+        eps = torch.randn(tuple(tensor.shape), generator=gen, dtype=torch.float32).to(tensor.device)
+        if eps.ndim >= 4:
+            eps = eps - eps.mean(dim=(-2, -1), keepdim=True)
+        return tensor + eps * (amount * envelope * _NOISE_AMP_SCALE) * ref_std
+
+    @staticmethod
+    def _finish(denoised: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        if not torch.isfinite(out).all():
+            log.warning("Non-finite values detected in post-CFG output; falling back to vanilla denoised.")
+            return denoised
+        return out if out.dtype == denoised.dtype else out.to(dtype=denoised.dtype)
+
+    def __call__(self, args: dict[str, Any]) -> torch.Tensor:
+        denoised = args["denoised"]
+        cur_sigma = float(args["sigma"].float().mean().item())
+        t_opts = args.get("model_options", {}).get("transformer_options", {})
+        rem, is_last, step_idx = self.tracker.progress(cur_sigma, t_opts)
+        new_step = self._advance(step_idx, cur_sigma)
+
+        if self.mode == "turbo_cfg1":
+            return self._turbo(denoised, rem, is_last, new_step, cur_sigma)
+        return self._cfg_guided(args, denoised, rem, is_last, new_step, cur_sigma)
+
+    def _turbo(
+        self, denoised: torch.Tensor, rem: float, is_last: bool, new_step: bool, cur_sigma: float
+    ) -> torch.Tensor:
+        o = self.o
+        fft_boost = o.get("turbo_fft_boost", 1.06)
+        lookahead = o.get("turbo_lookahead", 0.08)
+        active_max = o.get("active_sigma_max", 0.95)
+        noise = o.get("micro_noise", 0.05)
+
+        if abs(fft_boost - 1.0) <= _EPS and abs(lookahead) <= _EPS and noise <= 1e-5:
+            return denoised
+
+        d = denoised if denoised.dtype == torch.float32 else denoised.float()
+
+        use_history = self.history_ok and abs(lookahead) > _EPS
+        if use_history:
+            if self.cur_x0 is None or self.cur_x0.shape != d.shape:
+                self.prev_x0 = None
+            elif new_step:
+                self.prev_x0 = self.cur_x0
+            self.cur_x0 = d.detach().clone()
+
+        if rem > active_max or rem <= _TURBO_MIN_REM:
+            return denoised
+
+        env = (
+            min(1.0, (active_max - rem) / _TURBO_RAMP_IN_WIDTH)
+            * min(1.0, rem / _TURBO_RAMP_OUT_WIDTH)
         )
+        work = d
+
+        if abs(fft_boost - 1.0) > _EPS:
+            work = self.bandpass.boost(work, 1.0 + (fft_boost - 1.0) * env, 0.30)
+            work = _lock_channel_mean(d, work)
+
+        if noise > 1e-5:
+            work = self._micro_noise(work, _spatial_std(d), rem, is_last, noise, cur_sigma)
+
+        if use_history and self.prev_x0 is not None:
+            work = work + (lookahead * env) * (d - self.prev_x0)
+
+        return self._finish(denoised, work)
+
+    def _cfg_guided(
+        self,
+        args: dict[str, Any],
+        denoised: torch.Tensor,
+        rem: float,
+        is_last: bool,
+        new_step: bool,
+        cur_sigma: float,
+    ) -> torch.Tensor:
+        o = self.o
+        s = args["cond_scale"]
+        if abs(s) < 1e-5:
+            return denoised
+
+        detail_boost = o.get("fft_detail_boost", 1.15)
+        noise = o.get("micro_noise", 0.0)
+        env = (
+            min(1.0, max(0.0, (_CFG_FFT_START_REM - rem) / _CFG_FFT_RAMP_IN))
+            * min(1.0, max(0.0, rem / _CFG_FFT_RAMP_OUT))
+        )
+
+        if abs(s - 1.0) < 1e-5:
+            if (abs(detail_boost - 1.0) <= _EPS or env <= 0.0) and noise <= 1e-5:
+                return denoised
+            d = denoised if denoised.dtype == torch.float32 else denoised.float()
+            work = self.bandpass.boost(d, 1.0 + (detail_boost - 1.0) * env, 0.30)
+            work = _lock_channel_mean(d, work)
+            if noise > 1e-5:
+                work = self._micro_noise(work, _spatial_std(d), rem, is_last, noise, cur_sigma)
+            return self._finish(denoised, work)
+
+        ols_alpha = o.get("ols_alpha", 0.50)
+        ema_beta = o.get("ema_beta", 0.20)
+        eta = o.get("orthogonal_eta", 0.50)
+        rms_ratio = o.get("rms_ratio", 1.50)
+        rescale_phi = o.get("rescale_phi", 0.35)
+
+        c = args["cond_denoised"].float()
+        u = args["uncond_denoised"].float()
+        global_dims = tuple(range(1, c.ndim))
+        norm_dims = tuple(range(2, c.ndim)) if (self.is_flow and c.ndim >= 4) else global_dims
+
+        # 1) Least-squares uncond scaling in noise/velocity space
+        if ols_alpha > 0.0:
+            x_in = args["input"].float()
+            n_c = x_in - c
+            n_u = x_in - u
+            dot = (n_c * n_u).sum(dim=norm_dims, keepdim=True)
+            norm_sq = (n_u * n_u).sum(dim=norm_dims, keepdim=True) + _NORM_EPS
+            alpha_opt = torch.clamp(dot / norm_sq, min=_OLS_ALPHA_MIN, max=_OLS_ALPHA_MAX)
+            alpha = (1.0 - ols_alpha) + ols_alpha * alpha_opt
+            u_eff = x_in - alpha * n_u
+        else:
+            u_eff = u
+
+        diff = c - u_eff
+
+        # 2) Step-windowed EMA of the guidance difference
+        eff_beta = ema_beta * min(1.0, max(0.0, (rem - _CFG_EMA_END_REM) / _CFG_EMA_RAMP_SPAN))
+        if self.history_ok and eff_beta > _EPS:
+            if self.ema is None or self.ema.shape != diff.shape:
+                self.ema = diff.detach().clone()
+                self.prev_ema = self.ema
+            else:
+                if new_step:
+                    self.prev_ema = self.ema
+                self.ema = (1.0 - eff_beta) * diff + eff_beta * self.prev_ema
+            diff_fb = self.ema
+        else:
+            diff_fb = diff
+
+        # 3) Orthogonal projection (damp component parallel to conditional prediction)
+        if abs(eta - 1.0) > 1e-5:
+            c_unit = c / (torch.linalg.vector_norm(c, dim=global_dims, keepdim=True) + _NORM_EPS)
+            parallel = (diff_fb * c_unit).sum(dim=global_dims, keepdim=True) * c_unit
+            diff_proj = (diff_fb - parallel) + eta * parallel
+        else:
+            diff_proj = diff_fb
+
+        # 4) Band-pass FFT boost of guidance difference
+        diff_proj = self.bandpass.boost(diff_proj, 1.0 + (detail_boost - 1.0) * env, 0.20)
+
+        # 5) Relative RMS cap
+        if rms_ratio > 0.0:
+            c_rms = torch.sqrt(torch.mean(c * c, dim=norm_dims, keepdim=True) + _NORM_EPS).clamp(min=_EPS)
+            d_rms = torch.sqrt(torch.mean(diff_proj * diff_proj, dim=norm_dims, keepdim=True) + _NORM_EPS)
+            diff_proj = diff_proj * torch.minimum(
+                torch.ones_like(d_rms), rms_ratio * c_rms / (d_rms + _NORM_EPS)
+            )
+
+        out = u_eff + s * diff_proj
+
+        if noise > 1e-5:
+            out = self._micro_noise(
+                out, c.std(dim=norm_dims, keepdim=True).clamp(min=_STD_EPS),
+                rem, is_last, noise, cur_sigma,
+            )
+
+        # 6) Mean-preserving std matching against conditional prediction (x0 space)
+        if rescale_phi > 0.0:
+            ro_pos = c.std(dim=norm_dims, keepdim=True).clamp(min=_STD_EPS)
+            ro_cfg = out.std(dim=norm_dims, keepdim=True).clamp(min=_STD_EPS)
+            ratio = torch.clamp(ro_pos / ro_cfg, min=_RESCALE_RATIO_MIN, max=_RESCALE_RATIO_MAX)
+            mu = out.mean(dim=norm_dims, keepdim=True)
+            rescaled = (out - mu) * ratio + mu
+            out = rescale_phi * rescaled + (1.0 - rescale_phi) * out
+
+        return self._finish(denoised, out)
+
+
+def _parse_babul_math(value: Any) -> tuple[str, dict[str, Any]]:
+    """Parse DynamicCombo value into ``(mode, options)``."""
+    if value is None:
+        return "off", {}
+    if isinstance(value, str):
+        return value, {}
+    return value.get("babul_math", "off"), value
+
+
+def _validate_sampler_inputs(
+    model: Any,
+    seed: int,
+    steps: int,
+    cfg: float,
+    sampler_name: str,
+    scheduler: str,
+    positive: Any,
+    negative: Any,
+    latent_image: Any,
+    denoise: float,
+) -> tuple[int, float]:
+    """Validate sampler inputs early and return normalized ``(seed_64bit, denoise_clamped)``."""
+    if model is None:
+        raise ValueError("BABUL KSampler: 'model' input cannot be None.")
+    if positive is None or negative is None:
+        raise ValueError("BABUL KSampler: 'positive' and 'negative' conditioning inputs are required.")
+    if not isinstance(latent_image, dict) or "samples" not in latent_image:
+        raise ValueError("BABUL KSampler: 'latent_image' must be a latent dict containing 'samples'.")
+
+    samples = latent_image["samples"]
+    if not torch.is_tensor(samples) or samples.ndim < 3 or samples.shape[0] == 0:
+        raise ValueError("BABUL KSampler: 'latent_image[\"samples\"]' must be a non-empty tensor.")
+
+    if int(steps) < 1:
+        raise ValueError(f"BABUL KSampler: 'steps' must be >= 1, got {steps}.")
+    if not math.isfinite(float(cfg)) or float(cfg) < 0.0:
+        raise ValueError(f"BABUL KSampler: 'cfg' must be finite and >= 0.0, got {cfg}.")
+    if sampler_name not in comfy.samplers.KSampler.SAMPLERS:
+        raise ValueError(f"BABUL KSampler: unknown sampler_name '{sampler_name}'.")
+    if scheduler not in comfy.samplers.KSampler.SCHEDULERS:
+        raise ValueError(f"BABUL KSampler: unknown scheduler '{scheduler}'.")
+
+    denoise_f = float(denoise)
+    if not math.isfinite(denoise_f):
+        raise ValueError(f"BABUL KSampler: 'denoise' must be finite, got {denoise}.")
+    denoise_clamped = max(0.0, min(1.0, denoise_f))
+    if denoise_clamped != denoise_f:
+        log.warning("denoise=%s clamped to [0.0, 1.0] -> %s.", denoise, denoise_clamped)
+
+    # FIX: Clamp seed to 64-bit unsigned range per ComfyUI sampling standard.
+    seed_u64 = int(seed) & _SEED_MASK_64
+    return seed_u64, denoise_clamped
+
+
+def _validate_widget_inputs(**kwargs: Any) -> Union[bool, str]:
+    """Shared V3 validate_inputs logic for literal/unlinked sampler widgets."""
+    if "steps" in kwargs and int(kwargs["steps"]) < 1:
+        return "steps must be at least 1"
+    if "cfg" in kwargs and (not math.isfinite(float(kwargs["cfg"])) or float(kwargs["cfg"]) < 0.0):
+        return "cfg must be a finite number >= 0.0"
+    if "denoise" in kwargs:
+        d = float(kwargs["denoise"])
+        if not math.isfinite(d) or not (0.0 <= d <= 1.0):
+            return "denoise must be between 0.0 and 1.0"
+    if "sampler_name" in kwargs and kwargs["sampler_name"] not in comfy.samplers.KSampler.SAMPLERS:
+        return f"Invalid sampler_name: {kwargs['sampler_name']}"
+    if "scheduler" in kwargs and kwargs["scheduler"] not in comfy.samplers.KSampler.SCHEDULERS:
+        return f"Invalid scheduler: {kwargs['scheduler']}"
+    return True
+
+
+def _patch_babul_math(model: Any, babul_math: Any, seed: int, cfg: float, sampler_name: str) -> Any:
+    mode, opts = _parse_babul_math(babul_math)
+    if mode == "off":
+        return model
+    if mode not in ("turbo_cfg1", "cfg_guided"):
+        log.warning("Unknown babul_math mode %r; sampling unpatched.", mode)
+        return model
+
+    model_sampling = model.get_model_object("model_sampling")
+    const_cls = getattr(comfy.model_sampling, "CONST", None)
+    is_flow = const_cls is not None and isinstance(model_sampling, const_cls)
+    raw_smax = getattr(model_sampling, "sigma_max", 1.0)
+    sigma_max = float(raw_smax.item() if torch.is_tensor(raw_smax) else raw_smax)
+
+    history_enabled = sampler_name not in _MULTI_EVAL_SAMPLERS
+    tracker = _ScheduleTracker(is_flow, sigma_max, use_schedule=sampler_name not in _SCHEDULE_FREE_SAMPLERS)
+
+    cfg_is_one = abs(cfg - 1.0) < 1e-5
+    if not history_enabled:
+        log.info(
+            "Sampler '%s' evaluates the model several times per step: turbo_lookahead and "
+            "ema_beta are disabled (all other features stay active).",
+            sampler_name,
+        )
+    if mode == "turbo_cfg1" and not cfg_is_one:
+        log.info("turbo_cfg1 is active with cfg=%s (cfg_guided is recommended for CFG>1 models).", cfg)
+
+    m = model.clone()
+
+    if mode == "cfg_guided":
+        if cfg_is_one:
+            log.warning(
+                "cfg_guided with cfg=1.0: ComfyUI skips the uncond pass, so only the FFT "
+                "detail boost is active (OLS/EMA/orthogonal/RMS/rescale need cfg != 1)."
+            )
+        if m.model_options.get("sampler_post_cfg_function") or "sampler_cfg_function" in m.model_options:
+            log.warning(
+                "cfg_guided recomputes the CFG result and overrides CFG patches applied "
+                "upstream (PerpNeg, CFGNorm, SLG, ...). Remove them or use 'off'."
+            )
+
+    shift = opts.get("detail_sigma_shift", 0.0)
+    if abs(shift) > 1e-5:
+        prev = m.model_options.get("model_function_wrapper")
+        m.set_model_unet_function_wrapper(_SigmaShiftWrapper(shift, tracker, prev))
+
+    m.set_model_sampler_post_cfg_function(
+        _BabulGuidance(mode, opts, seed, tracker, is_flow, history_enabled)
+    )
+    return m
+
+
+# --------------------------------------------------------------------------- #
+# Shared schema & execution helpers
+# --------------------------------------------------------------------------- #
+def _babul_math_input() -> io.DynamicCombo.Input:
+    return io.DynamicCombo.Input(
+        "babul_math",
+        options=[
+            io.DynamicCombo.Option("off", []),
+            io.DynamicCombo.Option("turbo_cfg1", [
+                io.Float.Input(
+                    "turbo_fft_boost", default=1.06, min=0.90, max=1.30, step=0.01,
+                    tooltip="Band-Pass 2D FFT high-frequency detail boost in latent space (1.00 = neutral).",
+                ),
+                io.Float.Input(
+                    "turbo_lookahead", default=0.08, min=-0.20, max=0.30, step=0.02,
+                    tooltip="x0 trajectory extrapolation using consecutive step differences (0.00 = neutral). "
+                            "Disabled automatically for multi-evaluation samplers (heun, dpm_2, ...).",
+                ),
+                io.Float.Input(
+                    "active_sigma_max", default=0.95, min=0.20, max=1.00, step=0.05,
+                    tooltip="Upper progress threshold where corrections begin (0.90-1.00 recommended for crisp text & details).",
+                ),
+                io.Float.Input(
+                    "micro_noise", default=0.05, min=0.00, max=0.30, step=0.01,
+                    tooltip="Deterministic mid-step texture entropy; automatically disabled on the final step (0.00 = neutral).",
+                ),
+                io.Float.Input(
+                    "detail_sigma_shift", default=0.05, min=-0.20, max=0.20, step=0.01,
+                    tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
+                ),
+            ]),
+            io.DynamicCombo.Option("cfg_guided", [
+                io.Float.Input(
+                    "ols_alpha", default=0.50, min=0.0, max=1.0, step=0.05,
+                    tooltip="Least-squares (OLS) uncond scaling computed in noise/velocity space (0.0 = neutral).",
+                ),
+                io.Float.Input(
+                    "ema_beta", default=0.20, min=0.0, max=0.80, step=0.05,
+                    tooltip="Step-windowed EMA of the guidance difference; linearly tapers from 25% to 5% remaining steps "
+                            "and disables below 5% (0.0 = neutral). Disabled for multi-evaluation samplers.",
+                ),
+                io.Float.Input(
+                    "orthogonal_eta", default=0.50, min=0.0, max=1.0, step=0.05,
+                    tooltip="Dampens parallel guidance component to prevent oversaturation and color burn (1.0 = neutral).",
+                ),
+                io.Float.Input(
+                    "fft_detail_boost", default=1.15, min=0.80, max=1.60, step=0.05,
+                    tooltip="Band-Pass 2D FFT boost applied to the guidance difference vector; fades in/out at the start/end (1.0 = neutral).",
+                ),
+                io.Float.Input(
+                    "rms_ratio", default=1.50, min=0.0, max=5.0, step=0.10,
+                    tooltip="Post-FFT relative RMS norm cap; channel-wise for Flow models, global for EPS/V-Pred (0.0 = neutral).",
+                ),
+                io.Float.Input(
+                    "rescale_phi", default=0.35, min=0.0, max=1.0, step=0.05,
+                    tooltip="Mean-preserving std matching against the cond prediction in denoised/x0 space (0.0 = neutral).",
+                ),
+                io.Float.Input(
+                    "micro_noise", default=0.00, min=0.00, max=0.30, step=0.01,
+                    tooltip="Deterministic mid-step texture entropy applied before the std matching (0.0 = neutral).",
+                ),
+                io.Float.Input(
+                    "detail_sigma_shift", default=0.00, min=-0.20, max=0.20, step=0.01,
+                    tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
+                ),
+            ]),
+        ],
+    )
+
+
+def _sampler_inputs(with_mask: bool) -> list[Any]:
+    """Input list shared by both sampler nodes (order matters for saved workflows)."""
+    inputs: list[Any] = [
+        io.Model.Input("model"),
+        io.Int.Input("seed", default=0, min=0, max=_SEED_MASK_64, control_after_generate=True),
+        io.Int.Input("steps", default=12, min=1, max=10000),
+        io.Float.Input("cfg", default=1.0, min=0.0, max=100.0, step=0.1, round=0.01),
+        io.Combo.Input("sampler_name", options=comfy.samplers.KSampler.SAMPLERS, default="euler"),
+        io.Combo.Input("scheduler", options=comfy.samplers.KSampler.SCHEDULERS, default="simple"),
+        io.Conditioning.Input("positive"),
+        io.Conditioning.Input("negative"),
+        io.Latent.Input("latent_image"),
+    ]
+    if with_mask:
+        inputs += [
+            io.Mask.Input(
+                "mask", optional=True,
+                tooltip="Optional latent denoise mask (white=1.0 edits masked area, black=0.0 preserves original latent).",
+            ),
+            io.Boolean.Input(
+                "invert_mask", default=False, optional=True,
+                tooltip="Invert the connected mask so everything outside the white region is denoised instead "
+                        "(shown only while a mask is connected).",
+            ),
+        ]
+    inputs += [
+        io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
+        _babul_math_input(),
+    ]
+    return inputs
+
+
+def _run_sampler(
+    model: Any,
+    seed: int,
+    steps: int,
+    cfg: float,
+    sampler_name: str,
+    scheduler: str,
+    positive: Any,
+    negative: Any,
+    latent_image: dict[str, Any],
+    denoise: float,
+    babul_math: Any,
+) -> dict[str, Any]:
+    # FIX: Enforce early input validation and 64-bit seed / [0, 1] denoise clamping.
+    seed_u64, denoise_clamped = _validate_sampler_inputs(
+        model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, denoise
+    )
+    patched = _patch_babul_math(model, babul_math, seed_u64, cfg, sampler_name)
+    out = nodes.common_ksampler(
+        patched, seed_u64, steps, cfg, sampler_name, scheduler,
+        positive, negative, latent_image, denoise=denoise_clamped,
+    )[0]
+
+    # FIX: Warn on NaN/Inf or collapsed zero-variance latent outputs.
+    out_samples = out.get("samples") if isinstance(out, dict) else None
+    if torch.is_tensor(out_samples):
+        if not torch.isfinite(out_samples).all():
+            log.warning("Output latent contains NaN or Inf values.")
+        elif out_samples.numel() > 1 and float(out_samples.float().std().item()) < _STD_EPS:
+            log.warning("Output latent has near-zero variance (possible empty/flat result).")
+
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Nodes: samplers
+# --------------------------------------------------------------------------- #
+class BabulKSampler(io.ComfyNode):
+    """ComfyUI V3 KSampler with optional turbo_cfg1 and cfg_guided detail math."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
+        """Define the V3 input/output schema for BABUL KSampler."""
         return io.Schema(
             node_id="BabulKSampler",
             display_name="BABUL KSampler",
-            category="sampling",
+            category=CATEGORY_SAMPLING,
             description=(
                 "Enhanced ComfyUI V3 KSampler featuring Band-Pass 2D FFT detail boosting, "
-                "noise-space OLS scaling, sigma-windowed EMA, orthogonal CFG projection, "
-                "mean-preserving RescaleCFG, trajectory extrapolation, micro_noise, and detail_sigma_shift."
+                "noise-space OLS scaling, step-windowed EMA, orthogonal CFG projection, "
+                "x0-space std matching, trajectory extrapolation, micro_noise, and detail_sigma_shift. "
+                "Mode 'off' behaves like the stock KSampler."
             ),
-            inputs=[
-                io.Model.Input("model"),
-                io.Int.Input(
-                    "seed",
-                    default=0,
-                    min=0,
-                    max=0xffffffffffffffff,
-                    control_after_generate=True,
-                ),
-                io.Int.Input("steps", default=12, min=1, max=10000),
-                io.Float.Input("cfg", default=1.0, min=0.0, max=100.0, step=0.1, round=0.01),
-                io.Combo.Input(
-                    "sampler_name",
-                    options=comfy.samplers.KSampler.SAMPLERS,
-                    default="euler",
-                ),
-                io.Combo.Input(
-                    "scheduler",
-                    options=comfy.samplers.KSampler.SCHEDULERS,
-                    default="simple",
-                ),
-                io.Conditioning.Input("positive"),
-                io.Conditioning.Input("negative"),
-                io.Latent.Input("latent_image"),
-                io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
-                cls._babul_math_input(),
-            ],
-            outputs=[
-                io.Latent.Output(display_name="LATENT"),
-            ],
+            inputs=_sampler_inputs(with_mask=False),
+            outputs=[io.Latent.Output(display_name="LATENT")],
         )
 
     @classmethod
-    def _patch_babul_math(cls, model, babul_math: dict, seed: int):
-        mode = babul_math.get("babul_math", "off")
-        if mode == "off":
-            return model
-
-        model_sampling = model.get_model_object("model_sampling")
-        const_cls = getattr(comfy.model_sampling, "CONST", type(None))
-        is_flow = isinstance(model_sampling, const_cls) or hasattr(model_sampling, "shift")
-        raw_smax = getattr(model_sampling, "sigma_max", 1.0)
-        sigma_max = float(raw_smax.item() if torch.is_tensor(raw_smax) else raw_smax)
-
-        def get_raw_sigma_norm(cur_sigma: float) -> float:
-            if is_flow:
-                return min(1.0, max(0.0, cur_sigma / max(sigma_max, 1e-6)))
-            denom = max(math.atan(max(sigma_max, 1e-6)), 1e-6)
-            return min(1.0, max(0.0, math.atan(max(cur_sigma, 0.0)) / denom))
-
-        def get_schedule_progress(cur_sigma: float, transformer_options: dict, fallback_state: dict) -> tuple[float, bool]:
-            """
-            Returns remaining step progress [1.0 -> 0.0] and is_last_step from sample_sigmas.
-            Handles shifted Flow schedules (shift=3/5) and partial denoise (<1.0) accurately.
-            """
-            sample_sigmas = transformer_options.get("sample_sigmas", None) if transformer_options else None
-            if sample_sigmas is not None and len(sample_sigmas) >= 2:
-                active_sigmas = sample_sigmas[:-1]
-                total_steps = len(active_sigmas)
-                step_idx = int((active_sigmas.float() - cur_sigma).abs().argmin().item())
-                is_last_step = (step_idx >= total_steps - 1)
-                rem_progress = 1.0 - (step_idx / max(total_steps - 1, 1))
-                return rem_progress, is_last_step
-
-            raw_sn = get_raw_sigma_norm(cur_sigma)
-            if fallback_state["start_sigma_norm"] is None:
-                fallback_state["start_sigma_norm"] = max(raw_sn, 1e-6)
-            rem_progress = min(1.0, max(0.0, raw_sn / fallback_state["start_sigma_norm"]))
-            is_last_step = (rem_progress <= 0.05)
-            return rem_progress, is_last_step
-
-        m = model.clone()
-
-        # -------------------------------------------------------------
-        # 1. Optional Detail Sigma Shift (model_function_wrapper)
-        # -------------------------------------------------------------
-        detail_sigma_shift = babul_math.get("detail_sigma_shift", 0.0)
-        if abs(detail_sigma_shift) > 1e-5:
-            prev_wrapper = m.model_options.get("model_function_wrapper")
-            wrapper_state = {"start_sigma_norm": None}
-
-            def babul_unet_wrapper(apply_model, params):
-                t = params["timestep"]
-                cur_s = float(t.float().mean().item())
-                t_opts = params.get("c", {}).get("transformer_options", {})
-                rem_prog, is_last = get_schedule_progress(cur_s, t_opts, wrapper_state)
-
-                if not is_last and 0.10 < rem_prog < 0.85:
-                    phase = (rem_prog - 0.10) / 0.75
-                    bell = math.sin(math.pi * phase) ** 2
-                    scale = max(0.70, min(1.30, 1.0 - detail_sigma_shift * bell))
-                    new_params = dict(params)
-                    new_params["timestep"] = t * scale
-                else:
-                    new_params = params
-
-                if prev_wrapper is not None:
-                    return prev_wrapper(apply_model, new_params)
-                return apply_model(new_params["input"], new_params["timestep"], **new_params["c"])
-
-            m.set_model_unet_function_wrapper(babul_unet_wrapper)
-
-        # -------------------------------------------------------------
-        # 2. Post-CFG Mathematical Engine
-        # -------------------------------------------------------------
-        state = {
-            "last_sigma": None,
-            "prev_ema": None,
-            "ema_diff": None,
-            "prev_x0": None,
-            "cur_raw_x0": None,
-            "start_sigma_norm": None,
-            "hf_mask_cache": {},
-            "warned_cfg_mismatch": False,
-        }
-
-        def get_bandpass_mask(h: int, w: int, device: torch.device, radius_start: float) -> torch.Tensor:
-            key = (h, w, str(device), radius_start)
-            mask = state["hf_mask_cache"].get(key)
-            if mask is None:
-                cy, cx = h // 2, w // 2
-                yy = torch.arange(h, device=device, dtype=torch.float32).view(-1, 1) - cy
-                xx = torch.arange(w, device=device, dtype=torch.float32).view(1, -1) - cx
-                radius = torch.sqrt((yy / max(cy, 1)) ** 2 + (xx / max(cx, 1)) ** 2)
-                rise = torch.clamp((radius - radius_start) / 0.35, 0.0, 1.0)
-                fall = torch.clamp((1.15 - radius) / 0.30, 0.0, 1.0)
-                mask = rise * fall
-                state["hf_mask_cache"][key] = mask
-            return mask
-
-        def apply_fft_boost(tensor: torch.Tensor, boost: float, radius_start: float) -> torch.Tensor:
-            if abs(boost - 1.0) <= 1e-4 or tensor.ndim < 4:
-                return tensor
-            h, w = tensor.shape[-2], tensor.shape[-1]
-            try:
-                hf_mask = get_bandpass_mask(h, w, tensor.device, radius_start)
-                gain = 1.0 + (boost - 1.0) * hf_mask
-                freq = torch.fft.fft2(tensor, norm="ortho")
-                freq_shifted = torch.fft.fftshift(freq, dim=(-2, -1))
-                return torch.fft.ifft2(
-                    torch.fft.ifftshift(freq_shifted * gain, dim=(-2, -1)),
-                    norm="ortho",
-                ).real
-            except RuntimeError:
-                orig_dev = tensor.device
-                hf_mask = get_bandpass_mask(h, w, torch.device("cpu"), radius_start)
-                gain = 1.0 + (boost - 1.0) * hf_mask
-                freq = torch.fft.fft2(tensor.cpu(), norm="ortho")
-                freq_shifted = torch.fft.fftshift(freq, dim=(-2, -1))
-                return torch.fft.ifft2(
-                    torch.fft.ifftshift(freq_shifted * gain, dim=(-2, -1)),
-                    norm="ortho",
-                ).real.to(orig_dev)
-
-        def apply_micro_noise(
-            tensor: torch.Tensor,
-            ref_std: torch.Tensor,
-            rem_prog: float,
-            is_last_step: bool,
-            micro_noise: float,
-            cur_sigma: float,
-        ) -> torch.Tensor:
-            if micro_noise <= 1e-5 or is_last_step or not (0.15 < rem_prog < 0.65):
-                return tensor
-            phase = (rem_prog - 0.15) / 0.50
-            noise_env = math.sin(math.pi * phase)
-            step_seed = (int(seed) ^ int(round(cur_sigma * 10000))) & 0x7fffffff
-            try:
-                gen = torch.Generator(device=tensor.device).manual_seed(step_seed)
-                eps = torch.randn(tensor.shape, generator=gen, device=tensor.device, dtype=torch.float32)
-            except RuntimeError:
-                gen = torch.Generator(device="cpu").manual_seed(step_seed)
-                eps = torch.randn(tensor.shape, generator=gen, device="cpu", dtype=torch.float32).to(tensor.device)
-            if eps.ndim >= 4:
-                eps = eps - eps.mean(dim=(-2, -1), keepdim=True)
-            return tensor + eps * (micro_noise * noise_env * 0.12) * ref_std
-
-        def lock_channel_mean(orig: torch.Tensor, modified: torch.Tensor) -> torch.Tensor:
-            if orig.ndim < 4:
-                return modified
-            orig_mean = orig.mean(dim=(-2, -1), keepdim=True)
-            new_mean = modified.mean(dim=(-2, -1), keepdim=True)
-            return modified - new_mean + orig_mean
-
-        def babul_post_cfg_fn(args):
-            denoised = args["denoised"]
-            cond_d = args["cond_denoised"]
-            uncond_d = args["uncond_denoised"]
-            s = args["cond_scale"]
-            sigma = args["sigma"]
-            m_opts = args.get("model_options", {})
-            t_opts = m_opts.get("transformer_options", {})
-            cur_sigma = float(sigma.float().mean().item())
-            rem_prog, is_last_step = get_schedule_progress(cur_sigma, t_opts, state)
-            micro_noise = babul_math.get("micro_noise", 0.0)
-
-            # =========================================================
-            # MODE 1: TURBO / CFG=1.0 ENGINE
-            # =========================================================
-            if mode == "turbo_cfg1":
-                if abs(s - 1.0) > 1e-4 and not state["warned_cfg_mismatch"]:
-                    print(f"[BABUL KSampler] Info: turbo_cfg1 is active with cfg={s} (cfg_guided is recommended for CFG>1 models).")
-                    state["warned_cfg_mismatch"] = True
-
-                turbo_fft = babul_math.get("turbo_fft_boost", 1.06)
-                lookahead = babul_math.get("turbo_lookahead", 0.06)
-                active_smax = babul_math.get("active_sigma_max", 1.00)
-
-                if abs(turbo_fft - 1.0) <= 1e-4 and abs(lookahead) <= 1e-4 and micro_noise <= 1e-5:
-                    return denoised
-
-                d = denoised.float()
-
-                if state["cur_raw_x0"] is None or state["cur_raw_x0"].shape != d.shape:
-                    state["prev_x0"] = None
-                    state["last_sigma"] = cur_sigma
-                elif state["last_sigma"] is None or abs(cur_sigma - state["last_sigma"]) > 1e-6:
-                    state["prev_x0"] = state["cur_raw_x0"]
-                    state["last_sigma"] = cur_sigma
-                state["cur_raw_x0"] = d.detach().clone()
-
-                if rem_prog > active_smax or rem_prog <= 0.01:
-                    return denoised
-
-                ramp_in = min(1.0, (active_smax - rem_prog) / 0.15)
-                ramp_out = min(1.0, rem_prog / 0.10)
-                env = ramp_in * ramp_out
-
-                d_work = d
-
-                # 1. Band-Pass 2D FFT detail boost + DC mean lock
-                if abs(turbo_fft - 1.0) > 1e-4:
-                    eff_boost = 1.0 + (turbo_fft - 1.0) * env
-                    d_work = apply_fft_boost(d_work, eff_boost, radius_start=0.30)
-                    d_work = lock_channel_mean(d, d_work)
-
-                # 2. Zero-mean deterministic micro-noise (disabled on final step)
-                if micro_noise > 1e-5:
-                    ref_std = d.std(dim=(-2, -1), keepdim=True).clamp(min=1e-6) if d.ndim >= 4 else d.std().clamp(min=1e-6)
-                    d_work = apply_micro_noise(d_work, ref_std, rem_prog, is_last_step, micro_noise, cur_sigma)
-
-                # 3. x0 trajectory extrapolation applied last
-                if abs(lookahead) > 1e-4 and state["prev_x0"] is not None:
-                    d_work = d_work + (lookahead * env) * (d - state["prev_x0"])
-
-                if not torch.isfinite(d_work).all():
-                    return denoised
-
-                return d_work.to(dtype=denoised.dtype)
-
-            # =========================================================
-            # MODE 2: CFG GUIDED ENGINE (CFG > 1.0 Models)
-            # =========================================================
-            if abs(s) < 1e-5:
-                return denoised
-
-            detail_boost = babul_math.get("fft_detail_boost", 1.15)
-            fft_env = min(1.0, max(0.0, (0.85 - rem_prog) / 0.15))
-
-            if abs(s - 1.0) < 1e-5:
-                if (abs(detail_boost - 1.0) <= 1e-4 or fft_env <= 0.0) and micro_noise <= 1e-5:
-                    return denoised
-                d = denoised.float()
-                eff_boost = 1.0 + (detail_boost - 1.0) * fft_env
-                d_work = apply_fft_boost(d, eff_boost, radius_start=0.30)
-                d_work = lock_channel_mean(d, d_work)
-                if micro_noise > 1e-5:
-                    ref_std = d.std(dim=(-2, -1), keepdim=True).clamp(min=1e-6) if d.ndim >= 4 else d.std().clamp(min=1e-6)
-                    d_work = apply_micro_noise(d_work, ref_std, rem_prog, is_last_step, micro_noise, cur_sigma)
-                return d_work.to(dtype=denoised.dtype) if torch.isfinite(d_work).all() else denoised
-
-            ols_alpha = babul_math.get("ols_alpha", 0.50)
-            ema_beta = babul_math.get("ema_beta", 0.20)
-            eta = babul_math.get("orthogonal_eta", 0.50)
-            rms_ratio = babul_math.get("rms_ratio", 1.50)
-            rescale_phi = babul_math.get("rescale_phi", 0.35)
-
-            c = cond_d.float()
-            u = uncond_d.float()
-            global_dims = tuple(range(1, c.ndim))
-            norm_dims = tuple(range(2, c.ndim)) if (is_flow and c.ndim >= 4) else global_dims
-
-            # 1. OLS Regression Scaling in noise/velocity space (x - denoised)
-            if ols_alpha > 0.0:
-                x_in = args["input"].float()
-                n_c = x_in - c
-                n_u = x_in - u
-                dot = (n_c * n_u).sum(dim=norm_dims, keepdim=True)
-                norm_sq = (n_u * n_u).sum(dim=norm_dims, keepdim=True) + 1e-8
-                alpha_opt = torch.clamp(dot / norm_sq, min=0.25, max=2.0)
-                alpha = (1.0 - ols_alpha) + ols_alpha * alpha_opt
-                u_eff = x_in - alpha * n_u
-            else:
-                u_eff = u
-
-            diff = c - u_eff
-
-            # 2. Step-Windowed Normalized EMA (tapers 25%->5%, zero below 5%)
-            eff_ema_beta = ema_beta * min(1.0, max(0.0, (rem_prog - 0.05) / 0.20))
-            if eff_ema_beta > 1e-4:
-                if state["prev_ema"] is None or state["prev_ema"].shape != diff.shape:
-                    state["ema_diff"] = diff.detach().clone()
-                    state["prev_ema"] = state["ema_diff"]
-                    state["last_sigma"] = cur_sigma
-                else:
-                    if state["last_sigma"] is None or abs(cur_sigma - state["last_sigma"]) > 1e-6:
-                        state["prev_ema"] = state["ema_diff"]
-                        state["last_sigma"] = cur_sigma
-                    state["ema_diff"] = (1.0 - eff_ema_beta) * diff + eff_ema_beta * state["prev_ema"]
-                diff_fb = state["ema_diff"]
-            else:
-                diff_fb = diff
-
-            # 3. Orthogonal Vector Projection
-            if abs(eta - 1.0) > 1e-5:
-                c_norm = torch.linalg.vector_norm(c, dim=global_dims, keepdim=True) + 1e-8
-                c_unit = c / c_norm
-                diff_parallel = (diff_fb * c_unit).sum(dim=global_dims, keepdim=True) * c_unit
-                diff_orthogonal = diff_fb - diff_parallel
-                diff_proj = diff_orthogonal + eta * diff_parallel
-            else:
-                diff_proj = diff_fb
-
-            # 4. Band-Pass 2D FFT Detail Boost
-            eff_detail_boost = 1.0 + (detail_boost - 1.0) * fft_env
-            diff_proj = apply_fft_boost(diff_proj, eff_detail_boost, radius_start=0.20)
-
-            # 5. Relative RMS Norm Cap
-            if rms_ratio > 0.0:
-                c_rms = torch.sqrt(torch.mean(c * c, dim=norm_dims, keepdim=True) + 1e-8).clamp(min=1e-4)
-                diff_rms = torch.sqrt(torch.mean(diff_proj * diff_proj, dim=norm_dims, keepdim=True) + 1e-8)
-                max_allowed = rms_ratio * c_rms
-                scale_factor = torch.minimum(
-                    torch.ones_like(diff_rms),
-                    max_allowed / (diff_rms + 1e-8),
-                )
-                diff_proj = diff_proj * scale_factor
-
-            denoised_out = u_eff + s * diff_proj
-
-            # 6. Mid-Step Deterministic Micro-Noise (before RescaleCFG)
-            if micro_noise > 1e-5:
-                ref_std = c.std(dim=norm_dims, keepdim=True).clamp(min=1e-6)
-                denoised_out = apply_micro_noise(denoised_out, ref_std, rem_prog, is_last_step, micro_noise, cur_sigma)
-
-            # 7. Mean-Preserving RescaleCFG in denoised/x0 space
-            if rescale_phi > 0.0:
-                ro_pos = c.std(dim=norm_dims, keepdim=True).clamp(min=1e-6)
-                ro_cfg = denoised_out.std(dim=norm_dims, keepdim=True).clamp(min=1e-6)
-                ratio = torch.clamp(ro_pos / ro_cfg, min=0.25, max=2.0)
-                mu = denoised_out.mean(dim=norm_dims, keepdim=True)
-                denoised_rescaled = (denoised_out - mu) * ratio + mu
-                denoised_out = rescale_phi * denoised_rescaled + (1.0 - rescale_phi) * denoised_out
-
-            if not torch.isfinite(denoised_out).all():
-                return denoised
-
-            return denoised_out.to(dtype=denoised.dtype)
-
-        m.set_model_sampler_post_cfg_function(babul_post_cfg_fn)
-        return m
+    def validate_inputs(cls, **kwargs: Any) -> Union[bool, str]:
+        """Validate literal widget bounds before execution."""
+        return _validate_widget_inputs(**kwargs)
 
     @classmethod
     def execute(
         cls,
-        model,
+        model: Any,
         seed: int,
         steps: int,
         cfg: float,
         sampler_name: str,
         scheduler: str,
-        positive,
-        negative,
-        latent_image,
+        positive: Any,
+        negative: Any,
+        latent_image: dict[str, Any],
         denoise: float,
-        babul_math: dict,
+        babul_math: Any,
     ) -> io.NodeOutput:
-        patched_model = cls._patch_babul_math(model, babul_math, seed)
-
-        out_latent = nodes.common_ksampler(
-            patched_model,
-            seed,
-            steps,
-            cfg,
-            sampler_name,
-            scheduler,
-            positive,
-            negative,
-            latent_image,
-            denoise=denoise,
-        )[0]
-
-        return io.NodeOutput(out_latent)
+        """Run sampling with optional BABUL guidance patches."""
+        out = _run_sampler(
+            model, seed, steps, cfg, sampler_name, scheduler,
+            positive, negative, latent_image, denoise, babul_math,
+        )
+        return io.NodeOutput(out)
 
 
 class BabulKSamplerMask(io.ComfyNode):
+    """ComfyUI V3 KSampler with optional latent inpainting mask and dynamic invert toggle."""
+
     @classmethod
     def define_schema(cls) -> io.Schema:
+        """Define the V3 input/output schema for BABUL KSampler (Mask)."""
         return io.Schema(
             node_id="BabulKSamplerMask",
             display_name="BABUL KSampler (Mask)",
-            category="sampling",
+            category=CATEGORY_SAMPLING,
             description=(
                 "BABUL KSampler with optional latent inpainting mask support. "
                 "Denoises only the masked area (white=1.0) and preserves the rest untouched; "
-                "invert_mask appears automatically when a mask is connected."
+                "invert_mask is shown only while a mask is connected."
             ),
-            inputs=[
-                io.Model.Input("model"),
-                io.Int.Input(
-                    "seed",
-                    default=0,
-                    min=0,
-                    max=0xffffffffffffffff,
-                    control_after_generate=True,
-                ),
-                io.Int.Input("steps", default=12, min=1, max=10000),
-                io.Float.Input("cfg", default=1.0, min=0.0, max=100.0, step=0.1, round=0.01),
-                io.Combo.Input(
-                    "sampler_name",
-                    options=comfy.samplers.KSampler.SAMPLERS,
-                    default="euler",
-                ),
-                io.Combo.Input(
-                    "scheduler",
-                    options=comfy.samplers.KSampler.SCHEDULERS,
-                    default="simple",
-                ),
-                io.Conditioning.Input("positive"),
-                io.Conditioning.Input("negative"),
-                io.Latent.Input("latent_image"),
-                io.Mask.Input(
-                    "mask",
-                    optional=True,
-                    tooltip="Optional latent denoise mask (white=1.0 edits masked area, black=0.0 preserves original latent).",
-                ),
-                io.Boolean.Input(
-                    "invert_mask",
-                    default=False,
-                    optional=True,
-                    tooltip="Invert the connected mask so everything outside the white region is denoised instead.",
-                ),
-                io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
-                BabulKSampler._babul_math_input(),
-            ],
-            outputs=[
-                io.Latent.Output(display_name="LATENT"),
-            ],
+            inputs=_sampler_inputs(with_mask=True),
+            outputs=[io.Latent.Output(display_name="LATENT")],
         )
+
+    @classmethod
+    def validate_inputs(cls, **kwargs: Any) -> Union[bool, str]:
+        """Validate literal widget bounds before execution."""
+        return _validate_widget_inputs(**kwargs)
 
     @classmethod
     def _prepare_latent_with_mask(
         cls,
-        latent_image: dict,
+        latent_image: dict[str, Any],
         mask: Optional[torch.Tensor],
         invert_mask: bool,
-    ) -> dict:
+    ) -> dict[str, Any]:
+        if not isinstance(latent_image, dict) or "samples" not in latent_image:
+            raise ValueError("BABUL KSampler (Mask): 'latent_image' must contain 'samples'.")
         if mask is None:
             return latent_image
+        if not torch.is_tensor(mask) or mask.ndim < 2 or mask.numel() == 0:
+            raise ValueError("BABUL KSampler (Mask): 'mask' must be a non-empty tensor with at least 2 dimensions.")
 
-        latent = latent_image.copy()
-        samples = latent["samples"]
-        m = mask.float()
-
-        if samples.ndim == 5:
-            # 5D video latent: [B, C, T, H, W]
-            if m.ndim == 2:
-                m = m.unsqueeze(0).unsqueeze(0).unsqueeze(0)
-            elif m.ndim == 3:
-                if samples.shape[0] == 1 and m.shape[0] == samples.shape[2]:
-                    m = m.unsqueeze(0).unsqueeze(0)
-                else:
-                    m = m.unsqueeze(1).unsqueeze(1)
-            elif m.ndim == 4:
-                m = m[:, :1].unsqueeze(2)
-        else:
-            # 4D image latent: [B, C, H, W]
-            if m.ndim == 2:
-                m = m.unsqueeze(0).unsqueeze(0)
-            elif m.ndim == 3:
-                m = m.unsqueeze(1)
-            elif m.ndim == 4:
+        # FIX: Normalize 2D/3D/4D masks safely so multi-channel masks never expand batch size.
+        m = mask if mask.dtype == torch.float32 else mask.float()
+        if m.ndim == 2:
+            m = m.unsqueeze(0).unsqueeze(0)
+        elif m.ndim == 3:
+            m = m.unsqueeze(1)
+        elif m.ndim == 4:
+            if m.shape[-1] == 1 and m.shape[1] != 1:
+                m = m.permute(0, 3, 1, 2)
+            else:
                 m = m[:, :1, :, :]
+        else:
+            m = m.reshape((-1, 1, m.shape[-2], m.shape[-1]))
 
-        m = torch.clamp(m, 0.0, 1.0)
+        m = m.clamp(0.0, 1.0)
         if invert_mask:
             m = 1.0 - m
 
+        latent = latent_image.copy()
         latent["noise_mask"] = m
         return latent
 
     @classmethod
     def execute(
         cls,
-        model,
+        model: Any,
         seed: int,
         steps: int,
         cfg: float,
         sampler_name: str,
         scheduler: str,
-        positive,
-        negative,
-        latent_image,
+        positive: Any,
+        negative: Any,
+        latent_image: dict[str, Any],
         denoise: float,
-        babul_math: dict,
+        babul_math: Any,
         mask: Optional[torch.Tensor] = None,
         invert_mask: bool = False,
     ) -> io.NodeOutput:
-        patched_model = BabulKSampler._patch_babul_math(model, babul_math, seed)
-        prepared_latent = cls._prepare_latent_with_mask(latent_image, mask, invert_mask)
+        """Prepare optional latent mask and run BABUL sampling."""
+        latent = cls._prepare_latent_with_mask(latent_image, mask, bool(invert_mask))
+        out = _run_sampler(
+            model, seed, steps, cfg, sampler_name, scheduler,
+            positive, negative, latent, denoise, babul_math,
+        )
+        return io.NodeOutput(out)
 
-        out_latent = nodes.common_ksampler(
-            patched_model,
-            seed,
-            steps,
-            cfg,
-            sampler_name,
-            scheduler,
-            positive,
-            negative,
-            prepared_latent,
-            denoise=denoise,
-        )[0]
 
-        return io.NodeOutput(out_latent)
+# --------------------------------------------------------------------------- #
+# Node: white balance + OKLab vibrance / saturation
+# --------------------------------------------------------------------------- #
+class BabulWhiteBalance(io.ComfyNode):
+    """Bradford LMS white balance + perceptual OKLab vibrance and saturation node."""
+
+    _D65_XY = (0.3127, 0.3290)
+
+    _SRGB_TO_XYZ = (
+        (0.4124564, 0.3575761, 0.1804375),
+        (0.2126729, 0.7151522, 0.0721750),
+        (0.0193339, 0.1191920, 0.9503041),
+    )
+    _BRADFORD = (
+        (0.8951000, 0.2664000, -0.1614000),
+        (-0.7502000, 1.7135000, 0.0367000),
+        (0.0389000, -0.0685000, 1.0296000),
+    )
+    _LIN_TO_OKLMS = (
+        (0.4122214708, 0.5363325363, 0.0514459929),
+        (0.2119034982, 0.6806995451, 0.1073969566),
+        (0.0883024619, 0.2817188376, 0.6299787005),
+    )
+    _OKLMS_TO_LIN = (
+        (4.0767416621, -3.3077115913, 0.2309699292),
+        (-1.2684380046, 2.6097574011, -0.3413193965),
+        (-0.0041960863, -0.7034186147, 1.7076147010),
+    )
+    _OKLMS_TO_LAB = (
+        (0.2104542553, 0.7936177850, -0.0040720468),
+        (1.9779984951, -2.4285922050, 0.4505937099),
+        (0.0259040371, 0.7827717662, -0.8086757660),
+    )
+    _LAB_TO_OKLMS = (
+        (1.0000000000, 0.3963377774, 0.2158037573),
+        (1.0000000000, -0.1055613458, -0.0638541728),
+        (1.0000000000, -0.0894841775, -1.2914855480),
+    )
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Define the V3 input/output schema for BABUL White Balance."""
+        return io.Schema(
+            node_id="BabulWhiteBalance",
+            display_name="BABUL White Balance",
+            category=CATEGORY_IMAGE,
+            description=(
+                "Bradford LMS white balance + perceptual OKLab vibrance & saturation with Gaussian "
+                "skin-tone protection and chroma-compressing gamut mapping. Connect after VAE Decode."
+            ),
+            inputs=[
+                io.Image.Input("image"),
+                io.Float.Input(
+                    "temperature", default=0.0, min=-100.0, max=100.0, step=1.0,
+                    tooltip="Mired-linear color temperature relative to D65 (-100 = cool blue daylight, +100 = warm golden tungsten, 0 = neutral).",
+                ),
+                io.Float.Input(
+                    "tint", default=0.0, min=-100.0, max=100.0, step=1.0,
+                    tooltip="Perpendicular CIE 1960 Duv tint (-100 = green, +100 = magenta, 0 = neutral).",
+                ),
+                io.Float.Input(
+                    "vibrance", default=0.0, min=-100.0, max=100.0, step=1.0,
+                    tooltip="OKLab low-chroma priority vibrance with shadow noise guard and skin-tone protection (0 = neutral).",
+                ),
+                io.Float.Input(
+                    "saturation", default=0.0, min=-100.0, max=100.0, step=1.0,
+                    tooltip="Perceptual OKLab saturation with gamut mapping (-100 = perceptual B&W, 0 = neutral).",
+                ),
+                io.Float.Input(
+                    "skin_protection", default=0.75, min=0.00, max=1.00, step=0.05,
+                    tooltip="Attenuates positive vibrance boost across natural human skin hues in OKLab space.",
+                ),
+                io.Float.Input(
+                    "preserve_luminance", default=0.75, min=0.00, max=1.00, step=0.05,
+                    tooltip="Preserves original Rec.709 linear luminance during white balance adaptation.",
+                ),
+                io.Float.Input(
+                    "highlight_protection", default=0.80, min=0.00, max=1.00, step=0.05,
+                    tooltip="Soft shoulder above 0.85 linear that rolls white-balance overshoot into the displayable range "
+                            "instead of hard-clipping it (0 = hard clip). Neutral white stays pure white.",
+                ),
+                io.Mask.Input(
+                    "mask", optional=True,
+                    tooltip="Optional mask to apply color grading selectively (white=1.0 affected, black=0.0 preserved).",
+                ),
+                io.Boolean.Input(
+                    "invert_mask", default=False, optional=True,
+                    tooltip="Invert the connected mask (shown only while a mask is connected).",
+                ),
+            ],
+            outputs=[io.Image.Output(display_name="IMAGE")],
+        )
+
+    @staticmethod
+    def _cct_to_xy(T: float) -> tuple[float, float]:
+        """Kim et al. cubic-spline approximation of the Planckian locus (1667-25000 K)."""
+        T = max(_CCT_MIN, min(_CCT_MAX, T))
+        if T <= 4000.0:
+            x = -0.2661239e9 / (T ** 3) - 0.2343589e6 / (T ** 2) + 0.8776956e3 / T + 0.179910
+        else:
+            x = -3.0258469e9 / (T ** 3) + 2.1070379e6 / (T ** 2) + 0.2226347e3 / T + 0.240390
+
+        if T <= 2222.0:
+            y = -1.1063814 * (x ** 3) - 1.34811020 * (x ** 2) + 2.18555832 * x - 0.20219683
+        elif T <= 4000.0:
+            y = -0.9549476 * (x ** 3) - 1.37418593 * (x ** 2) + 2.09137015 * x - 0.16748867
+        else:
+            y = 3.0817580 * (x ** 3) - 5.87338670 * (x ** 2) + 3.75112997 * x - 0.37001483
+        return x, y
+
+    @staticmethod
+    def _xy_to_uv(x: float, y: float) -> tuple[float, float]:
+        denom = max(-2.0 * x + 12.0 * y + 3.0, _NORM_EPS)
+        return (4.0 * x) / denom, (6.0 * y) / denom
+
+    @staticmethod
+    def _uv_to_xy(u: float, v: float) -> tuple[float, float]:
+        denom = max(u - 4.0 * v + 2.0, _NORM_EPS)
+        return (1.5 * u) / denom, v / denom
+
+    @staticmethod
+    def _xy_to_xyz(x: float, y: float) -> tuple[float, float, float]:
+        y_safe = max(y, _SIGMA_EPS)
+        return x / y_safe, 1.0, (1.0 - x - y_safe) / y_safe
+
+    @classmethod
+    def _build_bradford_matrix(cls, temperature: float, tint: float, device: torch.device) -> torch.Tensor:
+        """Compute linear-sRGB adaptation matrix mapping D65 white to target CCT/Duv."""
+        t_ref = _WB_REF_CCT
+        mired_shift = temperature * (_WB_MIRED_WARM_SLOPE if temperature >= 0.0 else _WB_MIRED_COOL_SLOPE)
+        t_dst = max(_WB_DST_CCT_MIN, min(_WB_DST_CCT_MAX, 1e6 / max(1e6 / t_ref + mired_shift, 40.0)))
+
+        u0, v0 = cls._xy_to_uv(*cls._D65_XY)
+        u_ref, v_ref = cls._xy_to_uv(*cls._cct_to_xy(t_ref))
+        u_loc, v_loc = cls._xy_to_uv(*cls._cct_to_xy(t_dst))
+        u_dst, v_dst = u0 + (u_loc - u_ref), v0 + (v_loc - v_ref)
+
+        if abs(tint) > _EPS:
+            u_m, v_m = cls._xy_to_uv(*cls._cct_to_xy(max(_CCT_MIN, t_dst - _WB_TINT_FINITE_DIFF_K)))
+            u_p, v_p = cls._xy_to_uv(*cls._cct_to_xy(min(_CCT_MAX, t_dst + _WB_TINT_FINITE_DIFF_K)))
+            nx, ny = -(v_p - v_m), (u_p - u_m)
+            if ny > 0.0:
+                nx, ny = -nx, -ny
+            norm_len = max(math.hypot(nx, ny), _NORM_EPS)
+            duv = (tint / 100.0) * _WB_TINT_DUV_MAX
+            u_dst += duv * nx / norm_len
+            v_dst += duv * ny / norm_len
+
+        x_dst, y_dst = cls._uv_to_xy(u_dst, v_dst)
+
+        f64 = dict(dtype=torch.float64)
+        xyz_src = torch.tensor(cls._xy_to_xyz(*cls._D65_XY), **f64)
+        xyz_dst = torch.tensor(cls._xy_to_xyz(x_dst, y_dst), **f64)
+        m_s2x = torch.tensor(cls._SRGB_TO_XYZ, **f64)
+        m_b = torch.tensor(cls._BRADFORD, **f64)
+
+        lms_src = (m_b @ xyz_src).clamp(min=_SIGMA_EPS)
+        lms_dst = (m_b @ xyz_dst).clamp(min=_SIGMA_EPS)
+        m_adapt = torch.linalg.inv(m_b) @ torch.diag(lms_dst / lms_src) @ m_b
+        m = torch.linalg.inv(m_s2x) @ m_adapt @ m_s2x
+        return m.to(device=device, dtype=torch.float32)
+
+    @classmethod
+    def _get_oklab_matrices(
+        cls, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # OPT: Cache static OKLab matrices per device across runs.
+        key = str(device)
+        mats = _OKLAB_MATRIX_CACHE.get(key)
+        if mats is None:
+            mats = (
+                torch.tensor(cls._LIN_TO_OKLMS, dtype=torch.float32, device=device),
+                torch.tensor(cls._OKLMS_TO_LIN, dtype=torch.float32, device=device),
+                torch.tensor(cls._OKLMS_TO_LAB, dtype=torch.float32, device=device),
+                torch.tensor(cls._LAB_TO_OKLMS, dtype=torch.float32, device=device),
+            )
+            _OKLAB_MATRIX_CACHE[key] = mats
+        return mats
+
+    @classmethod
+    def _apply_oklab_vibrance_saturation(
+        cls,
+        lin_rgb: torch.Tensor,
+        vibrance: float,
+        saturation: float,
+        skin_protection: float,
+    ) -> torch.Tensor:
+        m1, m1_inv, m2, m2_inv = cls._get_oklab_matrices(lin_rgb.device)
+
+        lms = torch.matmul(lin_rgb, m1.T)
+        lms_cbrt = torch.sign(lms) * lms.abs().pow(1.0 / 3.0)
+        lab = torch.matmul(lms_cbrt, m2.T)
+
+        L, a, b = lab[..., 0:1], lab[..., 1:2], lab[..., 2:3]
+        C = torch.sqrt(a * a + b * b + 1e-12)
+
+        if abs(saturation) > _EPS:
+            if saturation >= 0.0:
+                sat_scale = 1.0 + (saturation / 100.0) * _OKLAB_SAT_POS_GAIN
+            else:
+                sat_scale = max(0.0, 1.0 + (saturation / 100.0))
+        else:
+            sat_scale = 1.0
+
+        vib_scale = torch.ones_like(C)
+        if abs(vibrance) > _EPS:
+            vib_norm = vibrance / 100.0
+            if vib_norm >= 0.0:
+                chroma_weight = (1.0 - torch.clamp(C / _OKLAB_CHROMA_NORM_POS, 0.0, 1.0)) ** _OKLAB_CHROMA_POW
+                shadow_guard = torch.clamp((L - _OKLAB_SHADOW_MIN_L) / _OKLAB_SHADOW_SPAN_L, 0.0, 1.0)
+                skin_attenuation: Union[float, torch.Tensor] = 1.0
+                if skin_protection > _EPS:
+                    hue = torch.atan2(b, a)
+                    hue_diff = torch.atan2(
+                        torch.sin(hue - _OKLAB_SKIN_HUE_RAD),
+                        torch.cos(hue - _OKLAB_SKIN_HUE_RAD),
+                    )
+                    skin_hue_mask = torch.exp(-0.5 * (hue_diff / _OKLAB_SKIN_HUE_SIGMA) ** 2)
+                    skin_chroma_mask = (
+                        torch.clamp((C - _OKLAB_SKIN_C_MIN) / _OKLAB_SKIN_C_RISE, 0.0, 1.0)
+                        * torch.clamp((_OKLAB_SKIN_C_MAX - C) / _OKLAB_SKIN_C_FALL, 0.0, 1.0)
+                    )
+                    skin_attenuation = 1.0 - skin_protection * skin_hue_mask * skin_chroma_mask
+                vib_scale = 1.0 + vib_norm * _OKLAB_VIB_POS_GAIN * chroma_weight * shadow_guard * skin_attenuation
+            else:
+                chroma_weight = 1.0 - 0.50 * torch.clamp(C / _OKLAB_CHROMA_NORM_NEG, 0.0, 1.0)
+                vib_scale = torch.clamp(1.0 + vib_norm * _OKLAB_VIB_NEG_GAIN * chroma_weight, min=0.0)
+
+        total_scale = (sat_scale * vib_scale).clamp(0.0, _OKLAB_TOTAL_SCALE_MAX)
+        lab_mod = torch.cat([L, a * total_scale, b * total_scale], dim=-1)
+
+        lms_mod = torch.matmul(lab_mod, m2_inv.T)
+        lin_mod = torch.matmul(lms_mod * lms_mod * lms_mod, m1_inv.T)
+
+        lab_gray = torch.cat([L, torch.zeros_like(a), torch.zeros_like(b)], dim=-1)
+        lms_gray = torch.matmul(lab_gray, m2_inv.T)
+        lin_gray = torch.matmul(lms_gray * lms_gray * lms_gray, m1_inv.T).clamp(0.0, 1.0)
+
+        # Radial chroma compression toward neutral lightness gray in linear RGB (approximate constant-hue).
+        delta = lin_mod - lin_gray
+        t_high = torch.where(
+            (delta > _NORM_EPS) & (lin_mod > 1.0),
+            (1.0 - lin_gray) / (delta + _NORM_EPS),
+            torch.ones_like(delta),
+        )
+        t_low = torch.where(
+            (delta < -_NORM_EPS) & (lin_mod < 0.0),
+            lin_gray / (-delta + _NORM_EPS),
+            torch.ones_like(delta),
+        )
+        t_gamut = torch.minimum(t_high, t_low).amin(dim=-1, keepdim=True).clamp(0.0, 1.0)
+        return (lin_gray + t_gamut * delta).clamp(0.0, 1.0)
+
+    @staticmethod
+    def _soft_shoulder(x: torch.Tensor, knee: float, peak: float) -> torch.Tensor:
+        """Map ``[knee, peak]`` smoothly onto ``[knee, 1]`` (C1 at knee)."""
+        if peak <= 1.0 + _SIGMA_EPS:
+            return x
+        r = (peak - knee) / (1.0 - knee)
+        xn = torch.clamp((x - knee) / (peak - knee), 0.0, 1.0)
+        g = r * xn / (1.0 + (r - 1.0) * xn)
+        return torch.where(x > knee, knee + (1.0 - knee) * g, x)
+
+    @staticmethod
+    def _srgb_to_linear(c: torch.Tensor) -> torch.Tensor:
+        c_pos = torch.clamp(c, min=0.0)
+        return torch.where(c_pos <= 0.04045, c_pos / 12.92, torch.pow((c_pos + 0.055) / 1.055, 2.4))
+
+    @staticmethod
+    def _linear_to_srgb(c: torch.Tensor) -> torch.Tensor:
+        c_pos = torch.clamp(c, min=0.0)
+        return torch.where(c_pos <= 0.0031308, c_pos * 12.92, 1.055 * torch.pow(c_pos, 1.0 / 2.4) - 0.055)
+
+    @staticmethod
+    def _prepare_image_mask(
+        mask: Optional[torch.Tensor],
+        batch_size: int,
+        height: int,
+        width: int,
+        invert_mask: bool,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        if mask is None:
+            return None
+        if not torch.is_tensor(mask) or mask.ndim < 2 or mask.numel() == 0:
+            raise ValueError("BABUL White Balance: 'mask' must be a non-empty tensor with at least 2 dimensions.")
+
+        m = mask.to(device=device, dtype=torch.float32)
+        if m.ndim == 2:
+            m = m.unsqueeze(0).unsqueeze(0)
+        elif m.ndim == 3:
+            m = m.unsqueeze(1)
+        elif m.ndim == 4:
+            if m.shape[-1] == 1 and m.shape[1] != 1:
+                m = m.permute(0, 3, 1, 2)
+            else:
+                m = m[:, :1, :, :]
+        else:
+            m = m.reshape((-1, 1, m.shape[-2], m.shape[-1]))
+
+        if m.shape[-2] != height or m.shape[-1] != width:
+            m = F.interpolate(m, size=(height, width), mode="bilinear", align_corners=False)
+
+        if m.shape[0] != batch_size:
+            reps = -(-batch_size // m.shape[0])
+            m = m.repeat(reps, 1, 1, 1)[:batch_size]
+
+        m = torch.clamp(m, 0.0, 1.0)
+        if invert_mask:
+            m = 1.0 - m
+        return m.permute(0, 2, 3, 1)
+
+    @classmethod
+    def execute(
+        cls,
+        image: torch.Tensor,
+        temperature: float,
+        tint: float,
+        vibrance: float,
+        saturation: float,
+        skin_protection: float,
+        preserve_luminance: float,
+        highlight_protection: float,
+        mask: Optional[torch.Tensor] = None,
+        invert_mask: bool = False,
+    ) -> io.NodeOutput:
+        """Apply Bradford white balance and OKLab vibrance/saturation to an IMAGE batch."""
+        # FIX: Early tensor shape and channel validation.
+        if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] == 0 or image.shape[-1] < 3:
+            raise ValueError(
+                "BABUL White Balance: 'image' must be a non-empty [B, H, W, C] tensor with C >= 3."
+            )
+
+        has_wb = abs(temperature) >= _EPS or abs(tint) >= _EPS
+        has_chroma = abs(vibrance) >= _EPS or abs(saturation) >= _EPS
+        if not has_wb and not has_chroma:
+            return io.NodeOutput(image)
+
+        orig_dtype = image.dtype
+        # OPT: Enforce torch.inference_mode() so no autograd graph is ever built.
+        with torch.inference_mode():
+            img = image if image.dtype == torch.float32 else image.float()
+            has_alpha = img.shape[-1] > 3
+
+            lin_orig = cls._srgb_to_linear(img[..., :3])
+            lin_work = lin_orig
+
+            if has_wb:
+                m_wb = cls._build_bradford_matrix(temperature, tint, img.device)
+                lin_work = torch.matmul(lin_work, m_wb.T).clamp(min=0.0)
+
+                if preserve_luminance > _EPS:
+                    y_orig = (
+                        0.2126 * lin_orig[..., 0:1]
+                        + 0.7152 * lin_orig[..., 1:2]
+                        + 0.0722 * lin_orig[..., 2:3]
+                    )
+                    y_new = (
+                        0.2126 * lin_work[..., 0:1]
+                        + 0.7152 * lin_work[..., 1:2]
+                        + 0.0722 * lin_work[..., 2:3]
+                    ).clamp(min=_STD_EPS)
+                    lum_scale = torch.clamp(y_orig / y_new, min=_WB_LUM_RATIO_MIN, max=_WB_LUM_RATIO_MAX)
+                    lin_work = (1.0 - preserve_luminance) * lin_work + preserve_luminance * lin_work * lum_scale
+
+                hard = lin_work.clamp(0.0, 1.0)
+                if highlight_protection > _EPS:
+                    # FIX: Use positive row sum so saturated primaries exceeding neutral white sum do not hard-clip.
+                    peak = float(m_wb.clamp(min=0.0).sum(dim=1).max().item())
+                    soft = cls._soft_shoulder(lin_work, _WB_HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
+                    lin_work = (1.0 - highlight_protection) * hard + highlight_protection * soft
+                else:
+                    lin_work = hard
+
+            if has_chroma:
+                lin_work = cls._apply_oklab_vibrance_saturation(
+                    lin_work, vibrance, saturation, skin_protection
+                )
+
+            m = cls._prepare_image_mask(
+                mask, img.shape[0], img.shape[1], img.shape[2], bool(invert_mask), img.device
+            )
+            if m is not None:
+                lin_work = lin_work * m + lin_orig * (1.0 - m)
+
+            srgb_out = torch.clamp(cls._linear_to_srgb(lin_work), 0.0, 1.0)
+            if has_alpha:
+                srgb_out = torch.cat([srgb_out, img[..., 3:]], dim=-1)
+
+            if not torch.isfinite(srgb_out).all():
+                log.warning("Non-finite values detected in BABUL White Balance output; returning input image.")
+                return io.NodeOutput(image)
+
+            out = srgb_out if srgb_out.dtype == orig_dtype else srgb_out.to(dtype=orig_dtype)
+            return io.NodeOutput(out)
