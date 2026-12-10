@@ -1,0 +1,15 @@
+[project]
+name = "ComfyUI-BABUL-KSampler"
+description = "Enhanced ComfyUI V3 KSampler (Band-Pass 2D FFT, OLS, EMA, orthogonal CFG, RescaleCFG, masking) and Bradford/OKLab White Balance nodes."
+version = "2.1.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/babul2015/ComfyUI-BABUL-KSampler"
+
+[tool.comfy]
+PublisherId = "babul2015"
+DisplayName = "ComfyUI-BABUL-KSampler"
+Icon = ""
+includes = []
