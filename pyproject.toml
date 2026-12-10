@@ -1,6 +1,6 @@
 [project]
 name = "ComfyUI-BABUL-KSampler"
-version = "2.2.1"
+version = "2.3.0"
 description = "Enhanced ComfyUI V3 KSampler (Band-Pass 2D FFT, OLS, EMA, orthogonal CFG, RescaleCFG, masking), Bradford/OKLab White Balance, and Guided-Filter Shadow & Clarity nodes."
 readme = "README.md"
 requires-python = ">=3.10"
