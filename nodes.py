@@ -5,7 +5,7 @@ Nodes
 * BABUL KSampler         - KSampler with optional x0-space / CFG-space detail math.
 * BABUL KSampler (Mask)  - same, with an optional latent denoise mask.
 * BABUL White Balance    - Bradford white balance + OKLab vibrance / saturation.
-* BABUL Shadow & Clarity - Guided-filter backlit shadow recovery, clarity, and shadow denoise.
+* BABUL Shadow & Clarity - Guided-filter backlit shadow recovery, active highlights, clarity, and shadow denoise.
 
 Credits / inspirations: Bjorn Ottosson (OKLab), Bradford chromatic adaptation,
 Kim et al. Planckian-locus approximation, He et al. Guided Filter,
@@ -27,7 +27,7 @@ import comfy.samplers
 import nodes
 from comfy_api.latest import io
 
-__version__ = "2.2.1"
+__version__ = "2.3.0"
 __author__ = "babul2015"
 __license__ = "MIT"
 
@@ -118,6 +118,7 @@ _OKLAB_TOTAL_SCALE_MAX = 3.00
 # Shadow & Clarity constants
 _SC_GAMMA = 2.2
 _SC_Y_EPS = 1e-7
+_SC_Y_OUT_MAX = 1.50
 _SC_RATIO_Y_MIN = 1e-5
 _SC_RATIO_GAIN_MAX = 4.0
 _SC_MACRO_RADIUS_FRAC = 0.035
@@ -132,6 +133,12 @@ _SC_DENOISE_POW = 1.6
 _SC_SHADOW_LIFT_GAIN = 1.35
 _SC_SHADOW_HIGH_POW = 2.2
 _SC_SHADOW_LOW_POW = 0.55
+_SC_HL_PULL_GAIN = 0.28
+_SC_HL_PULL_POW = 2.2
+_SC_HL_PULL_TAPER = 0.35
+_SC_HL_PUSH_GAIN = 0.25
+_SC_HL_PUSH_POW = 1.8
+_SC_HL_PUSH_SOFT_POW = 0.75
 _SC_CLARITY_GAIN = 0.65
 _SC_DETAIL_GAIN = 0.65
 _SC_DETAIL_GATE_MIN = 0.06
@@ -139,7 +146,9 @@ _SC_DETAIL_GATE_SPAN = 0.14
 _SC_CHROMA_COMP_GAIN = 0.18
 _SC_CHROMA_COMP_POW = 1.5
 _SC_PEAK_CLARITY_MARGIN = 0.75
+_SC_PEAK_DETAIL_MARGIN = 0.50
 _SC_PEAK_SHADOW_MARGIN = 0.75
+_SC_PEAK_HIGHLIGHT_MARGIN = 0.30
 
 _MULTI_EVAL_SAMPLERS = frozenset({
     "heun", "heunpp2",
@@ -302,8 +311,6 @@ class _BandPass:
         try:
             return self._filter(t_f32, boost, radius_start)
         except RuntimeError as err:
-            # FIX: Always propagate OOM and CPU failures, while keeping CPU fallback for
-            # non-CUDA backends (MPS/DirectML) or ROCm hipFFT edge cases.
             oom_cls = getattr(torch, "OutOfMemoryError", ())
             is_oom = (isinstance(err, oom_cls) if oom_cls else False) or "out of memory" in str(err).lower()
             if tensor.device.type == "cpu" or is_oom:
@@ -470,7 +477,6 @@ class _BabulGuidance:
                 self.prev_x0 = None
             elif new_step:
                 self.prev_x0 = self.cur_x0
-            # OPT: Skip unused cur_x0 clone on the final sampling step.
             if not is_last:
                 self.cur_x0 = d.detach().clone()
 
@@ -1222,7 +1228,6 @@ class BabulWhiteBalance(io.ComfyNode):
     @classmethod
     def _build_bradford_matrix(cls, temperature: float, tint: float, device: torch.device) -> torch.Tensor:
         """Compute and cache linear-sRGB adaptation matrix mapping D65 white to target CCT/Duv."""
-        # FIX: Round to 4 decimals to match _EPS = 1e-4 precision.
         cache_key = (round(float(temperature), 4), round(float(tint), 4), str(device))
         cached = _WB_MATRIX_CACHE.get(cache_key)
         if cached is not None:
@@ -1386,13 +1391,11 @@ class BabulWhiteBalance(io.ComfyNode):
         orig_dtype = image.dtype
         with torch.inference_mode():
             img = image if image.dtype == torch.float32 else image.float()
-            # FIX: Bail out early before GPU color math if input tensor already contains NaN/Inf.
             if not torch.isfinite(img).all():
                 log.warning("Non-finite values detected in BABUL White Balance input; returning input image.")
                 return io.NodeOutput(image)
 
             has_alpha = img.shape[-1] > 3
-
             lin_orig = _srgb_to_linear(img[..., :3])
             lin_work = lin_orig
 
@@ -1447,10 +1450,10 @@ class BabulWhiteBalance(io.ComfyNode):
 
 
 # --------------------------------------------------------------------------- #
-# Node: guided-filter backlit shadow recovery, clarity & shadow denoise
+# Node: guided-filter backlit shadow recovery, highlights, clarity & denoise
 # --------------------------------------------------------------------------- #
 class BabulShadowClarity(io.ComfyNode):
-    """Pure mathematical backlit shadow recovery, halo-free clarity, and shadow denoise node."""
+    """Pure mathematical backlit shadow recovery, active highlights, halo-free clarity, and shadow denoise node."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -1460,14 +1463,19 @@ class BabulShadowClarity(io.ComfyNode):
             display_name="BABUL Shadow & Clarity",
             category=CATEGORY_IMAGE,
             description=(
-                "Pure mathematical backlit shadow recovery, halo-free Guided Filter clarity (dehaze), "
-                "shadow noise suppression, and micro-detail enhancement in IMAGE space—no .pth model required."
+                "Pure mathematical backlit shadow recovery, active highlights control, halo-free Guided Filter "
+                "clarity (dehaze), shadow noise suppression, and micro-detail enhancement in IMAGE space—no .pth model required."
             ),
             inputs=[
                 io.Image.Input("image"),
                 io.Float.Input(
                     "shadow_recovery", default=0.45, min=0.00, max=1.00, step=0.05,
                     tooltip="Asymmetric backlit shadow lift; anchors pure blacks and bright skies while lifting dark subjects (0 = off).",
+                ),
+                io.Float.Input(
+                    "highlights", default=0.00, min=-1.00, max=1.00, step=0.05,
+                    tooltip="Photographer's active highlights control: negative values recover/darken bright skies & windows, "
+                            "positive values boost bright highlights (0 = off).",
                 ),
                 io.Float.Input(
                     "clarity", default=0.35, min=-0.50, max=1.00, step=0.05,
@@ -1483,7 +1491,8 @@ class BabulShadowClarity(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "highlight_protection", default=0.85, min=0.00, max=1.00, step=0.05,
-                    tooltip="Soft highlight roll-off above 0.85 linear RGB to prevent clipped whites (0 = hard clip).",
+                    tooltip="Clipping guard above 0.85 linear RGB: rolls clarity/detail overshoots smoothly into [0, 1] "
+                            "instead of hard-clipping flat white (0 = hard clip).",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -1502,6 +1511,7 @@ class BabulShadowClarity(io.ComfyNode):
         """Validate numeric ranges before queuing."""
         for k, lo, hi in (
             ("shadow_recovery", 0.0, 1.0),
+            ("highlights", -1.0, 1.0),
             ("clarity", -0.5, 1.0),
             ("detail_enhance", 0.0, 1.0),
             ("shadow_denoise", 0.0, 1.0),
@@ -1537,6 +1547,7 @@ class BabulShadowClarity(io.ComfyNode):
         cls,
         image: torch.Tensor,
         shadow_recovery: float,
+        highlights: float,
         clarity: float,
         detail_enhance: float,
         shadow_denoise: float,
@@ -1544,13 +1555,14 @@ class BabulShadowClarity(io.ComfyNode):
         mask: Optional[torch.Tensor] = None,
         invert_mask: bool = False,
     ) -> io.NodeOutput:
-        """Apply Guided Filter backlit shadow recovery, clarity, and micro-detail enhancement."""
+        """Apply Guided Filter shadow recovery, active highlights, clarity, and micro-detail enhancement."""
         if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] == 0 or image.shape[-1] < 3:
             raise ValueError(
                 "BABUL Shadow & Clarity: 'image' must be a non-empty [B, H, W, C] tensor with C >= 3."
             )
         for name, val, lo, hi in (
             ("shadow_recovery", shadow_recovery, 0.0, 1.0),
+            ("highlights", highlights, -1.0, 1.0),
             ("clarity", clarity, -0.5, 1.0),
             ("detail_enhance", detail_enhance, 0.0, 1.0),
             ("shadow_denoise", shadow_denoise, 0.0, 1.0),
@@ -1564,6 +1576,7 @@ class BabulShadowClarity(io.ComfyNode):
 
         if (
             abs(shadow_recovery) < _EPS
+            and abs(highlights) < _EPS
             and abs(clarity) < _EPS
             and abs(detail_enhance) < _EPS
             and abs(shadow_denoise) < _EPS
@@ -1573,7 +1586,6 @@ class BabulShadowClarity(io.ComfyNode):
         orig_dtype = image.dtype
         with torch.inference_mode():
             img = image if image.dtype == torch.float32 else image.float()
-            # FIX: Bail out early before GPU Guided Filter math if input already contains NaN/Inf.
             if not torch.isfinite(img).all():
                 log.warning("Non-finite values detected in BABUL Shadow & Clarity input; returning input image.")
                 return io.NodeOutput(image)
@@ -1603,7 +1615,9 @@ class BabulShadowClarity(io.ComfyNode):
             d_macro = y_clean - base_macro
             d_micro = y_clean - base_micro
 
-            base_out = base_macro
+            # FIX: Compute shadow_recovery and highlights independently on base_macro so both
+            # tonal controls remain orthogonal and strictly monotonic without inversion.
+            lift = 0.0
             if shadow_recovery > _EPS:
                 alpha = shadow_recovery * _SC_SHADOW_LIFT_GAIN
                 lift = (
@@ -1611,14 +1625,35 @@ class BabulShadowClarity(io.ComfyNode):
                     * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_SHADOW_HIGH_POW)
                     * (base_macro.clamp(min=_SC_Y_EPS) ** _SC_SHADOW_LOW_POW)
                 )
-                base_out = (base_macro + lift).clamp(0.0, 1.0)
+
+            hl_delta = 0.0
+            if highlights < -_EPS:
+                pull = -highlights
+                hl_delta = -(
+                    pull
+                    * _SC_HL_PULL_GAIN
+                    * (base_macro ** _SC_HL_PULL_POW)
+                    * (1.0 - _SC_HL_PULL_TAPER * base_macro)
+                )
+            elif highlights > _EPS:
+                push = highlights
+                hl_delta = (
+                    push
+                    * _SC_HL_PUSH_GAIN
+                    * (base_macro ** _SC_HL_PUSH_POW)
+                    * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_HL_PUSH_SOFT_POW)
+                )
+
+            base_out = (base_macro + lift + hl_delta).clamp(0.0, 1.0)
 
             y_out = base_out + (1.0 + clarity * _SC_CLARITY_GAIN) * d_macro
             if detail_enhance > _EPS:
                 detail_gate = torch.clamp((y_clean - _SC_DETAIL_GATE_MIN) / _SC_DETAIL_GATE_SPAN, 0.0, 1.0)
                 y_out = y_out + (detail_enhance * _SC_DETAIL_GAIN) * detail_gate * d_micro
 
-            y_out = y_out.clamp(0.0, 1.0).permute(0, 2, 3, 1)
+            # FIX: Allow clarity/detail overshoots above 1.0 up to _SC_Y_OUT_MAX so
+            # highlight_protection (_soft_shoulder) can rescue bright highlight texture instead of pre-clipping it.
+            y_out = y_out.clamp(0.0, _SC_Y_OUT_MAX).permute(0, 2, 3, 1)
             y_lin_out = torch.pow(y_out, _SC_GAMMA)
 
             gain_y = torch.clamp(y_lin_out / y_lin.clamp(min=_SC_RATIO_Y_MIN), min=0.0, max=_SC_RATIO_GAIN_MAX)
@@ -1632,7 +1667,13 @@ class BabulShadowClarity(io.ComfyNode):
 
             hard = lin_out.clamp(0.0, 1.0)
             if highlight_protection > _EPS:
-                peak = 1.0 + max(0.0, clarity) * _SC_PEAK_CLARITY_MARGIN + shadow_recovery * _SC_PEAK_SHADOW_MARGIN
+                peak = (
+                    1.0
+                    + max(0.0, clarity) * _SC_PEAK_CLARITY_MARGIN
+                    + detail_enhance * _SC_PEAK_DETAIL_MARGIN
+                    + shadow_recovery * _SC_PEAK_SHADOW_MARGIN
+                    + max(0.0, highlights) * _SC_PEAK_HIGHLIGHT_MARGIN
+                )
                 soft = _soft_shoulder(lin_out, _HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
                 lin_out = (1.0 - highlight_protection) * hard + highlight_protection * soft
             else:
