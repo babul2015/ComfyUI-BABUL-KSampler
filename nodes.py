@@ -5,11 +5,15 @@ Nodes
 * BABUL KSampler         - KSampler with optional x0-space / CFG-space detail math.
 * BABUL KSampler (Mask)  - same, with an optional latent denoise mask.
 * BABUL White Balance    - Bradford white balance + OKLab vibrance / saturation.
+* BABUL Shadow & Clarity - Guided-filter backlit shadow recovery, clarity, and shadow denoise.
 
 Credits / inspirations: Bjorn Ottosson (OKLab), Bradford chromatic adaptation,
-Kim et al. Planckian-locus approximation, APG (adaptive projected guidance),
-CFG-Zero* (optimal uncond scaling), Detail Daemon (sigma shifting idea).
+Kim et al. Planckian-locus approximation, He et al. Guided Filter,
+APG (adaptive projected guidance), CFG-Zero* (optimal uncond scaling),
+Detail Daemon (sigma shifting idea).
 """
+
+# SPDX-License-Identifier: MIT
 
 import logging
 import math
@@ -23,8 +27,7 @@ import comfy.samplers
 import nodes
 from comfy_api.latest import io
 
-# FIX: Add explicit module metadata for GitHub release hygiene.
-__version__ = "2.1.0"
+__version__ = "2.2.1"
 __author__ = "babul2015"
 __license__ = "MIT"
 
@@ -33,7 +36,6 @@ log = logging.getLogger("BABUL")
 CATEGORY_SAMPLING = "BABUL/sampling"
 CATEGORY_IMAGE = "BABUL/image"
 
-# FIX: Replace scattered inline magic numbers with named module constants.
 _EPS = 1e-4
 _SIGMA_EPS = 1e-6
 _NORM_EPS = 1e-8
@@ -71,6 +73,7 @@ _FFT_RISE_WIDTH = 0.35
 _FFT_FALL_TOP = 1.15
 _FFT_FALL_WIDTH = 0.30
 _MAX_MASK_CACHE = 32
+_MAX_WB_CACHE = 64
 
 # CFG guidance clamps
 _OLS_ALPHA_MIN = 0.25
@@ -79,6 +82,10 @@ _RESCALE_RATIO_MIN = 0.25
 _RESCALE_RATIO_MAX = 2.00
 
 # Color science / OKLab / Bradford constants
+_REC709_R = 0.2126
+_REC709_G = 0.7152
+_REC709_B = 0.0722
+
 _CCT_MIN = 1667.0
 _CCT_MAX = 25000.0
 _WB_REF_CCT = 6500.0
@@ -90,7 +97,7 @@ _WB_TINT_DUV_MAX = 0.035
 _WB_TINT_FINITE_DIFF_K = 50.0
 _WB_LUM_RATIO_MIN = 0.50
 _WB_LUM_RATIO_MAX = 2.00
-_WB_HIGHLIGHT_KNEE = 0.85
+_HIGHLIGHT_KNEE = 0.85
 
 _OKLAB_SAT_POS_GAIN = 0.85
 _OKLAB_CHROMA_NORM_POS = 0.26
@@ -108,6 +115,32 @@ _OKLAB_SKIN_C_MAX = 0.20
 _OKLAB_SKIN_C_FALL = 0.07
 _OKLAB_TOTAL_SCALE_MAX = 3.00
 
+# Shadow & Clarity constants
+_SC_GAMMA = 2.2
+_SC_Y_EPS = 1e-7
+_SC_RATIO_Y_MIN = 1e-5
+_SC_RATIO_GAIN_MAX = 4.0
+_SC_MACRO_RADIUS_FRAC = 0.035
+_SC_MACRO_RADIUS_MIN = 2
+_SC_MACRO_RADIUS_MAX = 64
+_SC_MICRO_RADIUS_FRAC = 0.008
+_SC_MICRO_RADIUS_MIN = 1
+_SC_MICRO_RADIUS_MAX = 14
+_SC_GUIDED_EPS_MACRO = 0.012
+_SC_GUIDED_EPS_MICRO = 0.004
+_SC_DENOISE_POW = 1.6
+_SC_SHADOW_LIFT_GAIN = 1.35
+_SC_SHADOW_HIGH_POW = 2.2
+_SC_SHADOW_LOW_POW = 0.55
+_SC_CLARITY_GAIN = 0.65
+_SC_DETAIL_GAIN = 0.65
+_SC_DETAIL_GATE_MIN = 0.06
+_SC_DETAIL_GATE_SPAN = 0.14
+_SC_CHROMA_COMP_GAIN = 0.18
+_SC_CHROMA_COMP_POW = 1.5
+_SC_PEAK_CLARITY_MARGIN = 0.75
+_SC_PEAK_SHADOW_MARGIN = 0.75
+
 _MULTI_EVAL_SAMPLERS = frozenset({
     "heun", "heunpp2",
     "dpm_2", "dpm_2_ancestral",
@@ -120,8 +153,73 @@ _MULTI_EVAL_SAMPLERS = frozenset({
 
 _SCHEDULE_FREE_SAMPLERS = frozenset({"dpm_fast", "dpm_adaptive"})
 
-# OPT: Cache static OKLab matrices per device to avoid repeated small H2D transfers.
 _OKLAB_MATRIX_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_WB_MATRIX_CACHE: dict[tuple[float, float, str], torch.Tensor] = {}
+
+
+# --------------------------------------------------------------------------- #
+# Shared image & mask utilities
+# --------------------------------------------------------------------------- #
+def _srgb_to_linear(c: torch.Tensor) -> torch.Tensor:
+    c_pos = torch.clamp(c, min=0.0)
+    return torch.where(c_pos <= 0.04045, c_pos / 12.92, torch.pow((c_pos + 0.055) / 1.055, 2.4))
+
+
+def _linear_to_srgb(c: torch.Tensor) -> torch.Tensor:
+    c_pos = torch.clamp(c, min=0.0)
+    return torch.where(c_pos <= 0.0031308, c_pos * 12.92, 1.055 * torch.pow(c_pos, 1.0 / 2.4) - 0.055)
+
+
+def _soft_shoulder(x: torch.Tensor, knee: float, peak: float) -> torch.Tensor:
+    """Map ``[knee, peak]`` smoothly onto ``[knee, 1]`` (C1 at knee)."""
+    if peak <= 1.0 + _SIGMA_EPS:
+        return x
+    r = (peak - knee) / (1.0 - knee)
+    xn = torch.clamp((x - knee) / (peak - knee), 0.0, 1.0)
+    g = r * xn / (1.0 + (r - 1.0) * xn)
+    return torch.where(x > knee, knee + (1.0 - knee) * g, x)
+
+
+def _prepare_image_mask(
+    mask: Optional[torch.Tensor],
+    batch_size: int,
+    height: int,
+    width: int,
+    invert_mask: bool,
+    device: torch.device,
+    node_name: str,
+) -> Optional[torch.Tensor]:
+    if mask is None:
+        return None
+    if not torch.is_tensor(mask) or mask.ndim < 2 or mask.numel() == 0:
+        raise ValueError(f"{node_name}: 'mask' must be a non-empty tensor with at least 2 dimensions.")
+
+    m = mask.to(device=device, dtype=torch.float32)
+    if not torch.isfinite(m).all():
+        raise ValueError(f"{node_name}: 'mask' contains NaN or Inf values.")
+    if m.ndim == 2:
+        m = m.unsqueeze(0).unsqueeze(0)
+    elif m.ndim == 3:
+        m = m.unsqueeze(1)
+    elif m.ndim == 4:
+        if m.shape[-1] == 1 and m.shape[1] != 1:
+            m = m.permute(0, 3, 1, 2)
+        else:
+            m = m[:, :1, :, :]
+    else:
+        m = m.reshape((-1, 1, m.shape[-2], m.shape[-1]))
+
+    if m.shape[-2] != height or m.shape[-1] != width:
+        m = F.interpolate(m, size=(height, width), mode="bilinear", align_corners=False)
+
+    if m.shape[0] != batch_size:
+        reps = -(-batch_size // m.shape[0])
+        m = m.repeat(reps, 1, 1, 1)[:batch_size]
+
+    m = torch.clamp(m, 0.0, 1.0)
+    if invert_mask:
+        m = 1.0 - m
+    return m.permute(0, 2, 3, 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -177,7 +275,6 @@ class _BandPass:
         key = (h, w, str(device), radius_start)
         mask = self._cache.get(key)
         if mask is None:
-            # FIX: Bound radial mask cache size to avoid unbounded memory growth.
             if len(self._cache) >= _MAX_MASK_CACHE:
                 self._cache.pop(next(iter(self._cache)))
             cy, cx = h // 2, w // 2
@@ -201,12 +298,24 @@ class _BandPass:
         """Apply radial band-pass FFT amplification on the last two spatial dimensions."""
         if abs(boost - 1.0) <= _EPS or tensor.ndim < 4:
             return tensor
-        # OPT: Avoid redundant float32 cast/copy when tensor is already float32.
         t_f32 = tensor if tensor.dtype == torch.float32 else tensor.float()
         try:
             return self._filter(t_f32, boost, radius_start)
-        except RuntimeError:
-            return self._filter(t_f32.cpu(), boost, radius_start).to(tensor.device)
+        except RuntimeError as err:
+            # FIX: Always propagate OOM and CPU failures, while keeping CPU fallback for
+            # non-CUDA backends (MPS/DirectML) or ROCm hipFFT edge cases.
+            oom_cls = getattr(torch, "OutOfMemoryError", ())
+            is_oom = (isinstance(err, oom_cls) if oom_cls else False) or "out of memory" in str(err).lower()
+            if tensor.device.type == "cpu" or is_oom:
+                raise
+            log.warning(
+                "FFT detail filtering failed on %s (%s); retrying this operation on CPU.",
+                tensor.device,
+                err,
+            )
+            return self._filter(t_f32.cpu(), boost, radius_start).to(
+                device=tensor.device, dtype=torch.float32
+            )
 
 
 def _lock_channel_mean(orig: torch.Tensor, modified: torch.Tensor) -> torch.Tensor:
@@ -218,7 +327,7 @@ def _lock_channel_mean(orig: torch.Tensor, modified: torch.Tensor) -> torch.Tens
 
 
 def _spatial_std(t: torch.Tensor) -> torch.Tensor:
-    s = t.std(dim=(-2, -1), keepdim=True) if t.ndim >= 4 else t.std()
+    s = t.std(dim=(-2, -1), keepdim=True, correction=0) if t.ndim >= 4 else t.std(correction=0)
     return s.clamp(min=_STD_EPS)
 
 
@@ -246,6 +355,20 @@ class _SigmaShiftWrapper:
             params = dict(params)
             params["timestep"] = t * scale
 
+            c = params.get("c")
+            if isinstance(c, dict):
+                c = dict(c)
+                transformer_options = c.get("transformer_options")
+                if isinstance(transformer_options, dict):
+                    transformer_options = dict(transformer_options)
+                    current_sigmas = transformer_options.get("sigmas")
+                    if torch.is_tensor(current_sigmas):
+                        transformer_options["sigmas"] = current_sigmas * scale
+                    elif isinstance(current_sigmas, (int, float)):
+                        transformer_options["sigmas"] = current_sigmas * scale
+                    c["transformer_options"] = transformer_options
+                params["c"] = c
+
         if self.prev is not None:
             return self.prev(apply_model, params)
         return apply_model(params["input"], params["timestep"], **params["c"])
@@ -265,7 +388,6 @@ class _BabulGuidance:
     ) -> None:
         self.mode = mode
         self.o = opts
-        # FIX: Mask seed to 64-bit unsigned range for deterministic bitwise mixing.
         self.seed = int(seed) & _SEED_MASK_64
         self.tracker = tracker
         self.is_flow = is_flow
@@ -348,7 +470,9 @@ class _BabulGuidance:
                 self.prev_x0 = None
             elif new_step:
                 self.prev_x0 = self.cur_x0
-            self.cur_x0 = d.detach().clone()
+            # OPT: Skip unused cur_x0 clone on the final sampling step.
+            if not is_last:
+                self.cur_x0 = d.detach().clone()
 
         if rem > active_max or rem <= _TURBO_MIN_REM:
             return denoised
@@ -465,14 +589,14 @@ class _BabulGuidance:
 
         if noise > 1e-5:
             out = self._micro_noise(
-                out, c.std(dim=norm_dims, keepdim=True).clamp(min=_STD_EPS),
+                out, c.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS),
                 rem, is_last, noise, cur_sigma,
             )
 
         # 6) Mean-preserving std matching against conditional prediction (x0 space)
         if rescale_phi > 0.0:
-            ro_pos = c.std(dim=norm_dims, keepdim=True).clamp(min=_STD_EPS)
-            ro_cfg = out.std(dim=norm_dims, keepdim=True).clamp(min=_STD_EPS)
+            ro_pos = c.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
+            ro_cfg = out.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
             ratio = torch.clamp(ro_pos / ro_cfg, min=_RESCALE_RATIO_MIN, max=_RESCALE_RATIO_MAX)
             mu = out.mean(dim=norm_dims, keepdim=True)
             rescaled = (out - mu) * ratio + mu
@@ -487,7 +611,12 @@ def _parse_babul_math(value: Any) -> tuple[str, dict[str, Any]]:
         return "off", {}
     if isinstance(value, str):
         return value, {}
-    return value.get("babul_math", "off"), value
+    if not isinstance(value, dict):
+        raise ValueError("BABUL KSampler: 'babul_math' must be a DynamicCombo mapping or mode string.")
+    mode = value.get("babul_math", "off")
+    if not isinstance(mode, str):
+        raise ValueError("BABUL KSampler: 'babul_math' mode must be a string.")
+    return mode, value
 
 
 def _validate_sampler_inputs(
@@ -530,7 +659,6 @@ def _validate_sampler_inputs(
     if denoise_clamped != denoise_f:
         log.warning("denoise=%s clamped to [0.0, 1.0] -> %s.", denoise, denoise_clamped)
 
-    # FIX: Clamp seed to 64-bit unsigned range per ComfyUI sampling standard.
     seed_u64 = int(seed) & _SEED_MASK_64
     return seed_u64, denoise_clamped
 
@@ -549,7 +677,36 @@ def _validate_widget_inputs(**kwargs: Any) -> Union[bool, str]:
         return f"Invalid sampler_name: {kwargs['sampler_name']}"
     if "scheduler" in kwargs and kwargs["scheduler"] not in comfy.samplers.KSampler.SCHEDULERS:
         return f"Invalid scheduler: {kwargs['scheduler']}"
+    if "babul_math" in kwargs:
+        try:
+            mode, _ = _parse_babul_math(kwargs["babul_math"])
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+        if mode not in ("off", "turbo_cfg1", "cfg_guided"):
+            return f"Invalid babul_math mode: {mode}"
     return True
+
+
+def _is_flow_model_sampling(model_sampling: Any) -> bool:
+    """Identify ComfyUI flow samplers, including Flux and Cosmos RFlow."""
+    if model_sampling is None:
+        return False
+
+    flow_types = tuple(
+        sampling_type
+        for sampling_type in (
+            getattr(comfy.model_sampling, "CONST", None),
+            getattr(comfy.model_sampling, "ModelSamplingDiscreteFlow", None),
+            getattr(comfy.model_sampling, "ModelSamplingFlux", None),
+            getattr(comfy.model_sampling, "ModelSamplingCosmosRFlow", None),
+        )
+        if isinstance(sampling_type, type)
+    )
+    if flow_types and isinstance(model_sampling, flow_types):
+        return True
+
+    class_name = type(model_sampling).__name__.lower()
+    return any(token in class_name for token in ("flow", "rflow", "flux"))
 
 
 def _patch_babul_math(model: Any, babul_math: Any, seed: int, cfg: float, sampler_name: str) -> Any:
@@ -561,8 +718,7 @@ def _patch_babul_math(model: Any, babul_math: Any, seed: int, cfg: float, sample
         return model
 
     model_sampling = model.get_model_object("model_sampling")
-    const_cls = getattr(comfy.model_sampling, "CONST", None)
-    is_flow = const_cls is not None and isinstance(model_sampling, const_cls)
+    is_flow = _is_flow_model_sampling(model_sampling)
     raw_smax = getattr(model_sampling, "sigma_max", 1.0)
     sigma_max = float(raw_smax.item() if torch.is_tensor(raw_smax) else raw_smax)
 
@@ -719,7 +875,6 @@ def _run_sampler(
     denoise: float,
     babul_math: Any,
 ) -> dict[str, Any]:
-    # FIX: Enforce early input validation and 64-bit seed / [0, 1] denoise clamping.
     seed_u64, denoise_clamped = _validate_sampler_inputs(
         model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, denoise
     )
@@ -729,12 +884,11 @@ def _run_sampler(
         positive, negative, latent_image, denoise=denoise_clamped,
     )[0]
 
-    # FIX: Warn on NaN/Inf or collapsed zero-variance latent outputs.
     out_samples = out.get("samples") if isinstance(out, dict) else None
     if torch.is_tensor(out_samples):
         if not torch.isfinite(out_samples).all():
             log.warning("Output latent contains NaN or Inf values.")
-        elif out_samples.numel() > 1 and float(out_samples.float().std().item()) < _STD_EPS:
+        elif out_samples.numel() > 1 and float(out_samples.float().std(correction=0).item()) < _STD_EPS:
             log.warning("Output latent has near-zero variance (possible empty/flat result).")
 
     return out
@@ -822,26 +976,71 @@ class BabulKSamplerMask(io.ComfyNode):
         mask: Optional[torch.Tensor],
         invert_mask: bool,
     ) -> dict[str, Any]:
+        """Attach a ComfyUI-compatible image or video noise mask to a latent."""
         if not isinstance(latent_image, dict) or "samples" not in latent_image:
             raise ValueError("BABUL KSampler (Mask): 'latent_image' must contain 'samples'.")
         if mask is None:
             return latent_image
-        if not torch.is_tensor(mask) or mask.ndim < 2 or mask.numel() == 0:
-            raise ValueError("BABUL KSampler (Mask): 'mask' must be a non-empty tensor with at least 2 dimensions.")
+        if not torch.is_tensor(mask) or mask.ndim < 2 or mask.ndim > 5 or mask.numel() == 0:
+            raise ValueError(
+                "BABUL KSampler (Mask): 'mask' must be a non-empty 2D-5D tensor."
+            )
 
-        # FIX: Normalize 2D/3D/4D masks safely so multi-channel masks never expand batch size.
+        samples = latent_image["samples"]
+        if not torch.is_tensor(samples) or samples.ndim not in (4, 5):
+            raise ValueError(
+                "BABUL KSampler (Mask): latent samples must be a 4D image or 5D video tensor."
+            )
+
         m = mask if mask.dtype == torch.float32 else mask.float()
-        if m.ndim == 2:
-            m = m.unsqueeze(0).unsqueeze(0)
-        elif m.ndim == 3:
-            m = m.unsqueeze(1)
-        elif m.ndim == 4:
-            if m.shape[-1] == 1 and m.shape[1] != 1:
-                m = m.permute(0, 3, 1, 2)
+        if not torch.isfinite(m).all():
+            raise ValueError("BABUL KSampler (Mask): 'mask' contains NaN or Inf values.")
+
+        if samples.ndim == 5:
+            batch_size = samples.shape[0]
+            if m.ndim == 2:
+                m = m.unsqueeze(0).unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 3:
+                if m.shape[0] == batch_size:
+                    m = m.unsqueeze(1).unsqueeze(2)
+                else:
+                    m = m.unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 4:
+                if m.shape[-1] == 1 and m.shape[1] != 1:
+                    m = m.permute(0, 3, 1, 2).unsqueeze(2)
+                elif batch_size == 1 and m.shape[0] > 1 and m.shape[1] == 1:
+                    m = m.permute(1, 0, 2, 3).unsqueeze(0)
+                elif m.shape[0] == batch_size and m.shape[1] == 1:
+                    m = m.unsqueeze(2)
+                elif m.shape[0] == 1 and m.shape[1] == 1:
+                    m = m.unsqueeze(2)
+                elif m.shape[0] != batch_size and m.shape[1] == 1:
+                    raise ValueError(
+                        "BABUL KSampler (Mask): [T,1,H,W] per-frame masks require "
+                        "a single-video batch; use [B,T,H,W] for batched video."
+                    )
+                else:
+                    m = m.unsqueeze(1)
             else:
-                m = m[:, :1, :, :]
+                if m.shape[1] != 1:
+                    raise ValueError(
+                        "BABUL KSampler (Mask): 5D video masks must have one channel "
+                        "in [B,1,T,H,W] layout."
+                    )
         else:
-            m = m.reshape((-1, 1, m.shape[-2], m.shape[-1]))
+            if m.ndim == 2:
+                m = m.unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 3:
+                m = m.unsqueeze(1)
+            elif m.ndim == 4:
+                if m.shape[-1] == 1 and m.shape[1] != 1:
+                    m = m.permute(0, 3, 1, 2)
+                if m.shape[1] != 1:
+                    m = m[:, :1, :, :]
+            else:
+                raise ValueError(
+                    "BABUL KSampler (Mask): image latents accept 2D, 3D, or 4D masks."
+                )
 
         m = m.clamp(0.0, 1.0)
         if invert_mask:
@@ -970,6 +1169,24 @@ class BabulWhiteBalance(io.ComfyNode):
             outputs=[io.Image.Output(display_name="IMAGE")],
         )
 
+    @classmethod
+    def validate_inputs(cls, **kwargs: Any) -> Union[bool, str]:
+        """Validate numeric ranges before queuing."""
+        for k, lo, hi in (
+            ("temperature", -100.0, 100.0),
+            ("tint", -100.0, 100.0),
+            ("vibrance", -100.0, 100.0),
+            ("saturation", -100.0, 100.0),
+            ("skin_protection", 0.0, 1.0),
+            ("preserve_luminance", 0.0, 1.0),
+            ("highlight_protection", 0.0, 1.0),
+        ):
+            if k in kwargs:
+                v = float(kwargs[k])
+                if not math.isfinite(v) or not (lo <= v <= hi):
+                    return f"{k} must be between {lo} and {hi}"
+        return True
+
     @staticmethod
     def _cct_to_xy(T: float) -> tuple[float, float]:
         """Kim et al. cubic-spline approximation of the Planckian locus (1667-25000 K)."""
@@ -1004,7 +1221,15 @@ class BabulWhiteBalance(io.ComfyNode):
 
     @classmethod
     def _build_bradford_matrix(cls, temperature: float, tint: float, device: torch.device) -> torch.Tensor:
-        """Compute linear-sRGB adaptation matrix mapping D65 white to target CCT/Duv."""
+        """Compute and cache linear-sRGB adaptation matrix mapping D65 white to target CCT/Duv."""
+        # FIX: Round to 4 decimals to match _EPS = 1e-4 precision.
+        cache_key = (round(float(temperature), 4), round(float(tint), 4), str(device))
+        cached = _WB_MATRIX_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(_WB_MATRIX_CACHE) >= _MAX_WB_CACHE:
+            _WB_MATRIX_CACHE.pop(next(iter(_WB_MATRIX_CACHE)))
+
         t_ref = _WB_REF_CCT
         mired_shift = temperature * (_WB_MIRED_WARM_SLOPE if temperature >= 0.0 else _WB_MIRED_COOL_SLOPE)
         t_dst = max(_WB_DST_CCT_MIN, min(_WB_DST_CCT_MAX, 1e6 / max(1e6 / t_ref + mired_shift, 40.0)))
@@ -1036,14 +1261,14 @@ class BabulWhiteBalance(io.ComfyNode):
         lms_src = (m_b @ xyz_src).clamp(min=_SIGMA_EPS)
         lms_dst = (m_b @ xyz_dst).clamp(min=_SIGMA_EPS)
         m_adapt = torch.linalg.inv(m_b) @ torch.diag(lms_dst / lms_src) @ m_b
-        m = torch.linalg.inv(m_s2x) @ m_adapt @ m_s2x
-        return m.to(device=device, dtype=torch.float32)
+        m = (torch.linalg.inv(m_s2x) @ m_adapt @ m_s2x).to(device=device, dtype=torch.float32)
+        _WB_MATRIX_CACHE[cache_key] = m
+        return m
 
     @classmethod
     def _get_oklab_matrices(
         cls, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        # OPT: Cache static OKLab matrices per device across runs.
         key = str(device)
         mats = _OKLAB_MATRIX_CACHE.get(key)
         if mats is None:
@@ -1111,83 +1336,13 @@ class BabulWhiteBalance(io.ComfyNode):
         lms_mod = torch.matmul(lab_mod, m2_inv.T)
         lin_mod = torch.matmul(lms_mod * lms_mod * lms_mod, m1_inv.T)
 
-        lab_gray = torch.cat([L, torch.zeros_like(a), torch.zeros_like(b)], dim=-1)
-        lms_gray = torch.matmul(lab_gray, m2_inv.T)
-        lin_gray = torch.matmul(lms_gray * lms_gray * lms_gray, m1_inv.T).clamp(0.0, 1.0)
+        lin_gray = (L * L * L).clamp(0.0, 1.0)
 
-        # Radial chroma compression toward neutral lightness gray in linear RGB (approximate constant-hue).
         delta = lin_mod - lin_gray
-        t_high = torch.where(
-            (delta > _NORM_EPS) & (lin_mod > 1.0),
-            (1.0 - lin_gray) / (delta + _NORM_EPS),
-            torch.ones_like(delta),
-        )
-        t_low = torch.where(
-            (delta < -_NORM_EPS) & (lin_mod < 0.0),
-            lin_gray / (-delta + _NORM_EPS),
-            torch.ones_like(delta),
-        )
+        t_high = torch.where(lin_mod > 1.0, (1.0 - lin_gray) / delta.clamp(min=_NORM_EPS), 1.0)
+        t_low = torch.where(lin_mod < 0.0, lin_gray / (-delta).clamp(min=_NORM_EPS), 1.0)
         t_gamut = torch.minimum(t_high, t_low).amin(dim=-1, keepdim=True).clamp(0.0, 1.0)
         return (lin_gray + t_gamut * delta).clamp(0.0, 1.0)
-
-    @staticmethod
-    def _soft_shoulder(x: torch.Tensor, knee: float, peak: float) -> torch.Tensor:
-        """Map ``[knee, peak]`` smoothly onto ``[knee, 1]`` (C1 at knee)."""
-        if peak <= 1.0 + _SIGMA_EPS:
-            return x
-        r = (peak - knee) / (1.0 - knee)
-        xn = torch.clamp((x - knee) / (peak - knee), 0.0, 1.0)
-        g = r * xn / (1.0 + (r - 1.0) * xn)
-        return torch.where(x > knee, knee + (1.0 - knee) * g, x)
-
-    @staticmethod
-    def _srgb_to_linear(c: torch.Tensor) -> torch.Tensor:
-        c_pos = torch.clamp(c, min=0.0)
-        return torch.where(c_pos <= 0.04045, c_pos / 12.92, torch.pow((c_pos + 0.055) / 1.055, 2.4))
-
-    @staticmethod
-    def _linear_to_srgb(c: torch.Tensor) -> torch.Tensor:
-        c_pos = torch.clamp(c, min=0.0)
-        return torch.where(c_pos <= 0.0031308, c_pos * 12.92, 1.055 * torch.pow(c_pos, 1.0 / 2.4) - 0.055)
-
-    @staticmethod
-    def _prepare_image_mask(
-        mask: Optional[torch.Tensor],
-        batch_size: int,
-        height: int,
-        width: int,
-        invert_mask: bool,
-        device: torch.device,
-    ) -> Optional[torch.Tensor]:
-        if mask is None:
-            return None
-        if not torch.is_tensor(mask) or mask.ndim < 2 or mask.numel() == 0:
-            raise ValueError("BABUL White Balance: 'mask' must be a non-empty tensor with at least 2 dimensions.")
-
-        m = mask.to(device=device, dtype=torch.float32)
-        if m.ndim == 2:
-            m = m.unsqueeze(0).unsqueeze(0)
-        elif m.ndim == 3:
-            m = m.unsqueeze(1)
-        elif m.ndim == 4:
-            if m.shape[-1] == 1 and m.shape[1] != 1:
-                m = m.permute(0, 3, 1, 2)
-            else:
-                m = m[:, :1, :, :]
-        else:
-            m = m.reshape((-1, 1, m.shape[-2], m.shape[-1]))
-
-        if m.shape[-2] != height or m.shape[-1] != width:
-            m = F.interpolate(m, size=(height, width), mode="bilinear", align_corners=False)
-
-        if m.shape[0] != batch_size:
-            reps = -(-batch_size // m.shape[0])
-            m = m.repeat(reps, 1, 1, 1)[:batch_size]
-
-        m = torch.clamp(m, 0.0, 1.0)
-        if invert_mask:
-            m = 1.0 - m
-        return m.permute(0, 2, 3, 1)
 
     @classmethod
     def execute(
@@ -1204,11 +1359,24 @@ class BabulWhiteBalance(io.ComfyNode):
         invert_mask: bool = False,
     ) -> io.NodeOutput:
         """Apply Bradford white balance and OKLab vibrance/saturation to an IMAGE batch."""
-        # FIX: Early tensor shape and channel validation.
         if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] == 0 or image.shape[-1] < 3:
             raise ValueError(
                 "BABUL White Balance: 'image' must be a non-empty [B, H, W, C] tensor with C >= 3."
             )
+        for name, val, lo, hi in (
+            ("temperature", temperature, -100.0, 100.0),
+            ("tint", tint, -100.0, 100.0),
+            ("vibrance", vibrance, -100.0, 100.0),
+            ("saturation", saturation, -100.0, 100.0),
+            ("skin_protection", skin_protection, 0.0, 1.0),
+            ("preserve_luminance", preserve_luminance, 0.0, 1.0),
+            ("highlight_protection", highlight_protection, 0.0, 1.0),
+        ):
+            numeric_value = float(val)
+            if not math.isfinite(numeric_value) or not (lo <= numeric_value <= hi):
+                raise ValueError(
+                    f"BABUL White Balance: '{name}' must be finite and between {lo} and {hi}, got {val}."
+                )
 
         has_wb = abs(temperature) >= _EPS or abs(tint) >= _EPS
         has_chroma = abs(vibrance) >= _EPS or abs(saturation) >= _EPS
@@ -1216,12 +1384,16 @@ class BabulWhiteBalance(io.ComfyNode):
             return io.NodeOutput(image)
 
         orig_dtype = image.dtype
-        # OPT: Enforce torch.inference_mode() so no autograd graph is ever built.
         with torch.inference_mode():
             img = image if image.dtype == torch.float32 else image.float()
+            # FIX: Bail out early before GPU color math if input tensor already contains NaN/Inf.
+            if not torch.isfinite(img).all():
+                log.warning("Non-finite values detected in BABUL White Balance input; returning input image.")
+                return io.NodeOutput(image)
+
             has_alpha = img.shape[-1] > 3
 
-            lin_orig = cls._srgb_to_linear(img[..., :3])
+            lin_orig = _srgb_to_linear(img[..., :3])
             lin_work = lin_orig
 
             if has_wb:
@@ -1230,23 +1402,22 @@ class BabulWhiteBalance(io.ComfyNode):
 
                 if preserve_luminance > _EPS:
                     y_orig = (
-                        0.2126 * lin_orig[..., 0:1]
-                        + 0.7152 * lin_orig[..., 1:2]
-                        + 0.0722 * lin_orig[..., 2:3]
+                        _REC709_R * lin_orig[..., 0:1]
+                        + _REC709_G * lin_orig[..., 1:2]
+                        + _REC709_B * lin_orig[..., 2:3]
                     )
                     y_new = (
-                        0.2126 * lin_work[..., 0:1]
-                        + 0.7152 * lin_work[..., 1:2]
-                        + 0.0722 * lin_work[..., 2:3]
+                        _REC709_R * lin_work[..., 0:1]
+                        + _REC709_G * lin_work[..., 1:2]
+                        + _REC709_B * lin_work[..., 2:3]
                     ).clamp(min=_STD_EPS)
                     lum_scale = torch.clamp(y_orig / y_new, min=_WB_LUM_RATIO_MIN, max=_WB_LUM_RATIO_MAX)
                     lin_work = (1.0 - preserve_luminance) * lin_work + preserve_luminance * lin_work * lum_scale
 
                 hard = lin_work.clamp(0.0, 1.0)
                 if highlight_protection > _EPS:
-                    # FIX: Use positive row sum so saturated primaries exceeding neutral white sum do not hard-clip.
                     peak = float(m_wb.clamp(min=0.0).sum(dim=1).max().item())
-                    soft = cls._soft_shoulder(lin_work, _WB_HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
+                    soft = _soft_shoulder(lin_work, _HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
                     lin_work = (1.0 - highlight_protection) * hard + highlight_protection * soft
                 else:
                     lin_work = hard
@@ -1256,18 +1427,230 @@ class BabulWhiteBalance(io.ComfyNode):
                     lin_work, vibrance, saturation, skin_protection
                 )
 
-            m = cls._prepare_image_mask(
-                mask, img.shape[0], img.shape[1], img.shape[2], bool(invert_mask), img.device
+            m = _prepare_image_mask(
+                mask, img.shape[0], img.shape[1], img.shape[2],
+                bool(invert_mask), img.device, "BABUL White Balance",
             )
             if m is not None:
                 lin_work = lin_work * m + lin_orig * (1.0 - m)
 
-            srgb_out = torch.clamp(cls._linear_to_srgb(lin_work), 0.0, 1.0)
+            srgb_out = torch.clamp(_linear_to_srgb(lin_work), 0.0, 1.0)
             if has_alpha:
                 srgb_out = torch.cat([srgb_out, img[..., 3:]], dim=-1)
 
             if not torch.isfinite(srgb_out).all():
                 log.warning("Non-finite values detected in BABUL White Balance output; returning input image.")
+                return io.NodeOutput(image)
+
+            out = srgb_out if srgb_out.dtype == orig_dtype else srgb_out.to(dtype=orig_dtype)
+            return io.NodeOutput(out)
+
+
+# --------------------------------------------------------------------------- #
+# Node: guided-filter backlit shadow recovery, clarity & shadow denoise
+# --------------------------------------------------------------------------- #
+class BabulShadowClarity(io.ComfyNode):
+    """Pure mathematical backlit shadow recovery, halo-free clarity, and shadow denoise node."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Define the V3 input/output schema for BABUL Shadow & Clarity."""
+        return io.Schema(
+            node_id="BabulShadowClarity",
+            display_name="BABUL Shadow & Clarity",
+            category=CATEGORY_IMAGE,
+            description=(
+                "Pure mathematical backlit shadow recovery, halo-free Guided Filter clarity (dehaze), "
+                "shadow noise suppression, and micro-detail enhancement in IMAGE space—no .pth model required."
+            ),
+            inputs=[
+                io.Image.Input("image"),
+                io.Float.Input(
+                    "shadow_recovery", default=0.45, min=0.00, max=1.00, step=0.05,
+                    tooltip="Asymmetric backlit shadow lift; anchors pure blacks and bright skies while lifting dark subjects (0 = off).",
+                ),
+                io.Float.Input(
+                    "clarity", default=0.35, min=-0.50, max=1.00, step=0.05,
+                    tooltip="Halo-free Guided Filter local contrast / dehaze pop (0 = off).",
+                ),
+                io.Float.Input(
+                    "detail_enhance", default=0.20, min=0.00, max=1.00, step=0.05,
+                    tooltip="Micro-detail sharpness gated away from flat noisy shadows (0 = off).",
+                ),
+                io.Float.Input(
+                    "shadow_denoise", default=0.20, min=0.00, max=1.00, step=0.05,
+                    tooltip="Edge-preserving smoothing in dark low-variance regions before shadow lifting (0 = off).",
+                ),
+                io.Float.Input(
+                    "highlight_protection", default=0.85, min=0.00, max=1.00, step=0.05,
+                    tooltip="Soft highlight roll-off above 0.85 linear RGB to prevent clipped whites (0 = hard clip).",
+                ),
+                io.Mask.Input(
+                    "mask", optional=True,
+                    tooltip="Optional mask to apply shadow & clarity selectively (white=1.0 affected, black=0.0 preserved).",
+                ),
+                io.Boolean.Input(
+                    "invert_mask", default=False, optional=True,
+                    tooltip="Invert the connected mask (shown only while a mask is connected).",
+                ),
+            ],
+            outputs=[io.Image.Output(display_name="IMAGE")],
+        )
+
+    @classmethod
+    def validate_inputs(cls, **kwargs: Any) -> Union[bool, str]:
+        """Validate numeric ranges before queuing."""
+        for k, lo, hi in (
+            ("shadow_recovery", 0.0, 1.0),
+            ("clarity", -0.5, 1.0),
+            ("detail_enhance", 0.0, 1.0),
+            ("shadow_denoise", 0.0, 1.0),
+            ("highlight_protection", 0.0, 1.0),
+        ):
+            if k in kwargs:
+                v = float(kwargs[k])
+                if not math.isfinite(v) or not (lo <= v <= hi):
+                    return f"{k} must be between {lo} and {hi}"
+        return True
+
+    @staticmethod
+    def _box_filter(x: torch.Tensor, radius: int) -> torch.Tensor:
+        if x.shape[-2] <= 1 or x.shape[-1] <= 1:
+            return x
+        r = max(1, min(radius, x.shape[-2] - 1, x.shape[-1] - 1))
+        padded = F.pad(x, (r, r, r, r), mode="reflect")
+        return F.avg_pool2d(padded, kernel_size=2 * r + 1, stride=1)
+
+    @classmethod
+    def _guided_filter(cls, guide: torch.Tensor, radius: int, eps: float) -> torch.Tensor:
+        mean_i = cls._box_filter(guide, radius)
+        mean_ii = cls._box_filter(guide * guide, radius)
+        var_i = (mean_ii - mean_i * mean_i).clamp(min=0.0)
+        a = var_i / (var_i + eps)
+        b = mean_i - a * mean_i
+        mean_a = cls._box_filter(a, radius)
+        mean_b = cls._box_filter(b, radius)
+        return (mean_a * guide + mean_b).clamp(0.0, 1.0)
+
+    @classmethod
+    def execute(
+        cls,
+        image: torch.Tensor,
+        shadow_recovery: float,
+        clarity: float,
+        detail_enhance: float,
+        shadow_denoise: float,
+        highlight_protection: float,
+        mask: Optional[torch.Tensor] = None,
+        invert_mask: bool = False,
+    ) -> io.NodeOutput:
+        """Apply Guided Filter backlit shadow recovery, clarity, and micro-detail enhancement."""
+        if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] == 0 or image.shape[-1] < 3:
+            raise ValueError(
+                "BABUL Shadow & Clarity: 'image' must be a non-empty [B, H, W, C] tensor with C >= 3."
+            )
+        for name, val, lo, hi in (
+            ("shadow_recovery", shadow_recovery, 0.0, 1.0),
+            ("clarity", clarity, -0.5, 1.0),
+            ("detail_enhance", detail_enhance, 0.0, 1.0),
+            ("shadow_denoise", shadow_denoise, 0.0, 1.0),
+            ("highlight_protection", highlight_protection, 0.0, 1.0),
+        ):
+            numeric_value = float(val)
+            if not math.isfinite(numeric_value) or not (lo <= numeric_value <= hi):
+                raise ValueError(
+                    f"BABUL Shadow & Clarity: '{name}' must be finite and between {lo} and {hi}, got {val}."
+                )
+
+        if (
+            abs(shadow_recovery) < _EPS
+            and abs(clarity) < _EPS
+            and abs(detail_enhance) < _EPS
+            and abs(shadow_denoise) < _EPS
+        ):
+            return io.NodeOutput(image)
+
+        orig_dtype = image.dtype
+        with torch.inference_mode():
+            img = image if image.dtype == torch.float32 else image.float()
+            # FIX: Bail out early before GPU Guided Filter math if input already contains NaN/Inf.
+            if not torch.isfinite(img).all():
+                log.warning("Non-finite values detected in BABUL Shadow & Clarity input; returning input image.")
+                return io.NodeOutput(image)
+
+            has_alpha = img.shape[-1] > 3
+            lin_orig = _srgb_to_linear(img[..., :3])
+
+            h, w = img.shape[1], img.shape[2]
+            min_dim = max(2, min(h, w))
+            r_macro = max(_SC_MACRO_RADIUS_MIN, min(_SC_MACRO_RADIUS_MAX, int(round(min_dim * _SC_MACRO_RADIUS_FRAC))))
+            r_micro = max(_SC_MICRO_RADIUS_MIN, min(_SC_MICRO_RADIUS_MAX, int(round(min_dim * _SC_MICRO_RADIUS_FRAC))))
+
+            y_lin = (
+                _REC709_R * lin_orig[..., 0:1]
+                + _REC709_G * lin_orig[..., 1:2]
+                + _REC709_B * lin_orig[..., 2:3]
+            ).clamp(min=0.0)
+            y_perc = torch.pow(y_lin.clamp(min=_SC_Y_EPS), 1.0 / _SC_GAMMA).permute(0, 3, 1, 2)
+
+            base_micro = cls._guided_filter(y_perc, r_micro, eps=_SC_GUIDED_EPS_MICRO)
+            y_clean = y_perc
+            if shadow_denoise > _EPS:
+                w_dn = shadow_denoise * ((1.0 - y_perc).clamp(0.0, 1.0) ** _SC_DENOISE_POW)
+                y_clean = y_perc * (1.0 - w_dn) + base_micro * w_dn
+
+            base_macro = cls._guided_filter(y_clean, r_macro, eps=_SC_GUIDED_EPS_MACRO)
+            d_macro = y_clean - base_macro
+            d_micro = y_clean - base_micro
+
+            base_out = base_macro
+            if shadow_recovery > _EPS:
+                alpha = shadow_recovery * _SC_SHADOW_LIFT_GAIN
+                lift = (
+                    alpha
+                    * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_SHADOW_HIGH_POW)
+                    * (base_macro.clamp(min=_SC_Y_EPS) ** _SC_SHADOW_LOW_POW)
+                )
+                base_out = (base_macro + lift).clamp(0.0, 1.0)
+
+            y_out = base_out + (1.0 + clarity * _SC_CLARITY_GAIN) * d_macro
+            if detail_enhance > _EPS:
+                detail_gate = torch.clamp((y_clean - _SC_DETAIL_GATE_MIN) / _SC_DETAIL_GATE_SPAN, 0.0, 1.0)
+                y_out = y_out + (detail_enhance * _SC_DETAIL_GAIN) * detail_gate * d_micro
+
+            y_out = y_out.clamp(0.0, 1.0).permute(0, 2, 3, 1)
+            y_lin_out = torch.pow(y_out, _SC_GAMMA)
+
+            gain_y = torch.clamp(y_lin_out / y_lin.clamp(min=_SC_RATIO_Y_MIN), min=0.0, max=_SC_RATIO_GAIN_MAX)
+            lin_out = lin_orig * gain_y
+
+            if shadow_recovery > _EPS:
+                y_actual = y_lin * gain_y
+                lift_mask = (1.0 - base_macro.permute(0, 2, 3, 1)).clamp(0.0, 1.0) ** _SC_CHROMA_COMP_POW
+                sat_comp = 1.0 + _SC_CHROMA_COMP_GAIN * shadow_recovery * lift_mask
+                lin_out = (y_actual + (lin_out - y_actual) * sat_comp).clamp(min=0.0)
+
+            hard = lin_out.clamp(0.0, 1.0)
+            if highlight_protection > _EPS:
+                peak = 1.0 + max(0.0, clarity) * _SC_PEAK_CLARITY_MARGIN + shadow_recovery * _SC_PEAK_SHADOW_MARGIN
+                soft = _soft_shoulder(lin_out, _HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
+                lin_out = (1.0 - highlight_protection) * hard + highlight_protection * soft
+            else:
+                lin_out = hard
+
+            m = _prepare_image_mask(
+                mask, img.shape[0], img.shape[1], img.shape[2],
+                bool(invert_mask), img.device, "BABUL Shadow & Clarity",
+            )
+            if m is not None:
+                lin_out = lin_out * m + lin_orig * (1.0 - m)
+
+            srgb_out = torch.clamp(_linear_to_srgb(lin_out), 0.0, 1.0)
+            if has_alpha:
+                srgb_out = torch.cat([srgb_out, img[..., 3:]], dim=-1)
+
+            if not torch.isfinite(srgb_out).all():
+                log.warning("Non-finite values detected in BABUL Shadow & Clarity output; returning input image.")
                 return io.NodeOutput(image)
 
             out = srgb_out if srgb_out.dtype == orig_dtype else srgb_out.to(dtype=orig_dtype)
