@@ -1,6 +1,10 @@
 import { app } from "../../scripts/app.js";
 
-const TARGET_NODE_IDS = new Set(["BabulKSamplerMask", "BabulWhiteBalance"]);
+const TARGET_NODE_IDS = new Set([
+    "BabulKSamplerMask",
+    "BabulWhiteBalance",
+    "BabulShadowClarity",
+]);
 
 function isTargetNode(node) {
     return TARGET_NODE_IDS.has(node?.comfyClass) || TARGET_NODE_IDS.has(node?.type);
@@ -13,10 +17,12 @@ function hasMaskLink(node) {
 }
 
 function syncInvertMaskVisibility(node) {
-    if (!isTargetNode(node) || !node.widgets) return;
+    // FIX: Guard against deleted/unmounted nodes during deferred callbacks.
+    if (!node?.graph || !isTargetNode(node) || !node.widgets) return;
 
     const invertWidget = node.widgets.find((w) => w.name === "invert_mask");
-    if (!invertWidget) return;
+    // FIX: Do not hide or alter computeSize if invert_mask was converted to an input socket.
+    if (!invertWidget || invertWidget.type === "converted-widget") return;
 
     const show = hasMaskLink(node);
     invertWidget.options = invertWidget.options || {};
