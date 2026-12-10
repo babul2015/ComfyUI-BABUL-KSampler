@@ -9,6 +9,123 @@ from comfy_api.latest import io
 
 class BabulKSampler(io.ComfyNode):
     @classmethod
+    def _babul_math_input(cls) -> io.DynamicCombo.Input:
+        return io.DynamicCombo.Input(
+            "babul_math",
+            options=[
+                io.DynamicCombo.Option("turbo_cfg1", [
+                    io.Float.Input(
+                        "turbo_fft_boost",
+                        default=1.06,
+                        min=0.90,
+                        max=1.30,
+                        step=0.01,
+                        tooltip="Band-Pass 2D FFT high-frequency detail boost in latent space (1.00 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "turbo_lookahead",
+                        default=0.08,
+                        min=-0.20,
+                        max=0.30,
+                        step=0.02,
+                        tooltip="x0 trajectory extrapolation using consecutive step differences (0.00 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "active_sigma_max",
+                        default=0.95,
+                        min=0.20,
+                        max=1.00,
+                        step=0.05,
+                        tooltip="Upper progress threshold where corrections begin (0.90-1.00 recommended for crisp text & details).",
+                    ),
+                    io.Float.Input(
+                        "micro_noise",
+                        default=0.05,
+                        min=0.00,
+                        max=0.30,
+                        step=0.01,
+                        tooltip="Deterministic mid-step texture entropy; automatically disabled on the final step (0.00 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "detail_sigma_shift",
+                        default=0.05,
+                        min=-0.20,
+                        max=0.20,
+                        step=0.01,
+                        tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
+                    ),
+                ]),
+                io.DynamicCombo.Option("cfg_guided", [
+                    io.Float.Input(
+                        "ols_alpha",
+                        default=0.50,
+                        min=0.0,
+                        max=1.0,
+                        step=0.05,
+                        tooltip="Least-squares (OLS) uncond scaling computed in noise/velocity space (0.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "ema_beta",
+                        default=0.20,
+                        min=0.0,
+                        max=0.80,
+                        step=0.05,
+                        tooltip="Step-windowed normalized EMA; linearly tapers from 25% to 5% remaining steps and disables below 5% (0.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "orthogonal_eta",
+                        default=0.50,
+                        min=0.0,
+                        max=1.0,
+                        step=0.05,
+                        tooltip="Dampens parallel guidance component to prevent oversaturation and color burn (1.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "fft_detail_boost",
+                        default=1.15,
+                        min=0.80,
+                        max=1.60,
+                        step=0.05,
+                        tooltip="Band-Pass 2D FFT boost applied to the guidance difference vector (1.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "rms_ratio",
+                        default=1.50,
+                        min=0.0,
+                        max=5.0,
+                        step=0.10,
+                        tooltip="Post-FFT relative RMS norm cap; channel-wise for Flow models, global for EPS/V-Pred (0.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "rescale_phi",
+                        default=0.35,
+                        min=0.0,
+                        max=1.0,
+                        step=0.05,
+                        tooltip="Mean-preserving RescaleCFG in denoised/x0 space (0.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "micro_noise",
+                        default=0.00,
+                        min=0.00,
+                        max=0.30,
+                        step=0.01,
+                        tooltip="Deterministic mid-step texture entropy applied before RescaleCFG (0.0 = neutral).",
+                    ),
+                    io.Float.Input(
+                        "detail_sigma_shift",
+                        default=0.00,
+                        min=-0.20,
+                        max=0.20,
+                        step=0.01,
+                        tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
+                    ),
+                ]),
+                io.DynamicCombo.Option("off", []),
+            ],
+        )
+
+    @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="BabulKSampler",
@@ -17,8 +134,7 @@ class BabulKSampler(io.ComfyNode):
             description=(
                 "Enhanced ComfyUI V3 KSampler featuring Band-Pass 2D FFT detail boosting, "
                 "noise-space OLS scaling, sigma-windowed EMA, orthogonal CFG projection, "
-                "mean-preserving RescaleCFG, trajectory extrapolation, micro_noise, detail_sigma_shift, "
-                "and optional latent inpainting mask."
+                "mean-preserving RescaleCFG, trajectory extrapolation, micro_noise, and detail_sigma_shift."
             ),
             inputs=[
                 io.Model.Input("model"),
@@ -44,179 +160,13 @@ class BabulKSampler(io.ComfyNode):
                 io.Conditioning.Input("positive"),
                 io.Conditioning.Input("negative"),
                 io.Latent.Input("latent_image"),
-                io.Mask.Input(
-                    "mask",
-                    optional=True,
-                    tooltip="Optional latent denoise mask (white=1.0 edits masked area, black=0.0 preserves original latent).",
-                ),
-                io.Boolean.Input(
-                    "invert_mask",
-                    default=False,
-                    optional=True,
-                    tooltip="Invert the connected mask so everything outside the white region is denoised instead.",
-                ),
                 io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
-
-                io.DynamicCombo.Input(
-                    "babul_math",
-                    options=[
-                        io.DynamicCombo.Option("turbo_cfg1", [
-                            io.Float.Input(
-                                "turbo_fft_boost",
-                                default=1.06,
-                                min=0.90,
-                                max=1.30,
-                                step=0.01,
-                                tooltip="Band-Pass 2D FFT high-frequency detail boost in latent space (1.00 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "turbo_lookahead",
-                                default=0.08,
-                                min=-0.20,
-                                max=0.30,
-                                step=0.02,
-                                tooltip="x0 trajectory extrapolation using consecutive step differences (0.00 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "active_sigma_max",
-                                default=0.95,
-                                min=0.20,
-                                max=1.00,
-                                step=0.05,
-                                tooltip="Upper progress threshold where corrections begin (0.90-1.00 recommended for crisp text & details).",
-                            ),
-                            io.Float.Input(
-                                "micro_noise",
-                                default=0.05,
-                                min=0.00,
-                                max=0.30,
-                                step=0.01,
-                                tooltip="Deterministic mid-step texture entropy; automatically disabled on the final step (0.00 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "detail_sigma_shift",
-                                default=0.05,
-                                min=-0.20,
-                                max=0.20,
-                                step=0.01,
-                                tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
-                            ),
-                        ]),
-                        io.DynamicCombo.Option("cfg_guided", [
-                            io.Float.Input(
-                                "ols_alpha",
-                                default=0.50,
-                                min=0.0,
-                                max=1.0,
-                                step=0.05,
-                                tooltip="Least-squares (OLS) uncond scaling computed in noise/velocity space (0.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "ema_beta",
-                                default=0.20,
-                                min=0.0,
-                                max=0.80,
-                                step=0.05,
-                                tooltip="Step-windowed normalized EMA; linearly tapers from 25% to 5% remaining steps and disables below 5% (0.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "orthogonal_eta",
-                                default=0.50,
-                                min=0.0,
-                                max=1.0,
-                                step=0.05,
-                                tooltip="Dampens parallel guidance component to prevent oversaturation and color burn (1.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "fft_detail_boost",
-                                default=1.15,
-                                min=0.80,
-                                max=1.60,
-                                step=0.05,
-                                tooltip="Band-Pass 2D FFT boost applied to the guidance difference vector (1.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "rms_ratio",
-                                default=1.50,
-                                min=0.0,
-                                max=5.0,
-                                step=0.10,
-                                tooltip="Post-FFT relative RMS norm cap; channel-wise for Flow models, global for EPS/V-Pred (0.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "rescale_phi",
-                                default=0.35,
-                                min=0.0,
-                                max=1.0,
-                                step=0.05,
-                                tooltip="Mean-preserving RescaleCFG in denoised/x0 space (0.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "micro_noise",
-                                default=0.00,
-                                min=0.00,
-                                max=0.30,
-                                step=0.01,
-                                tooltip="Deterministic mid-step texture entropy applied before RescaleCFG (0.0 = neutral).",
-                            ),
-                            io.Float.Input(
-                                "detail_sigma_shift",
-                                default=0.00,
-                                min=-0.20,
-                                max=0.20,
-                                step=0.01,
-                                tooltip="Detail Daemon style shift: slightly scales model sigma and effective step amplitude in mid-steps (0.00 = neutral).",
-                            ),
-                        ]),
-                        io.DynamicCombo.Option("off", []),
-                    ],
-                ),
+                cls._babul_math_input(),
             ],
             outputs=[
                 io.Latent.Output(display_name="LATENT"),
             ],
         )
-
-    @classmethod
-    def _prepare_latent_with_mask(
-        cls,
-        latent_image: dict,
-        mask: Optional[torch.Tensor],
-        invert_mask: bool,
-    ) -> dict:
-        if mask is None:
-            return latent_image
-
-        latent = latent_image.copy()
-        samples = latent["samples"]
-        m = mask.float()
-
-        if samples.ndim == 5:
-            # 5D video latent: [B, C, T, H, W]
-            if m.ndim == 2:
-                m = m.unsqueeze(0).unsqueeze(0).unsqueeze(0)
-            elif m.ndim == 3:
-                if samples.shape[0] == 1 and m.shape[0] == samples.shape[2]:
-                    m = m.unsqueeze(0).unsqueeze(0)
-                else:
-                    m = m.unsqueeze(1).unsqueeze(1)
-            elif m.ndim == 4:
-                m = m[:, :1].unsqueeze(2)
-        else:
-            # 4D image latent: [B, C, H, W]
-            if m.ndim == 2:
-                m = m.unsqueeze(0).unsqueeze(0)
-            elif m.ndim == 3:
-                m = m.unsqueeze(1)
-            elif m.ndim == 4:
-                m = m[:, :1, :, :]
-
-        m = torch.clamp(m, 0.0, 1.0)
-        if invert_mask:
-            m = 1.0 - m
-
-        latent["noise_mask"] = m
-        return latent
 
     @classmethod
     def _patch_babul_math(cls, model, babul_math: dict, seed: int):
@@ -562,10 +512,139 @@ class BabulKSampler(io.ComfyNode):
         latent_image,
         denoise: float,
         babul_math: dict,
+    ) -> io.NodeOutput:
+        patched_model = cls._patch_babul_math(model, babul_math, seed)
+
+        out_latent = nodes.common_ksampler(
+            patched_model,
+            seed,
+            steps,
+            cfg,
+            sampler_name,
+            scheduler,
+            positive,
+            negative,
+            latent_image,
+            denoise=denoise,
+        )[0]
+
+        return io.NodeOutput(out_latent)
+
+
+class BabulKSamplerMask(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="BabulKSamplerMask",
+            display_name="BABUL KSampler (Mask)",
+            category="sampling",
+            description=(
+                "BABUL KSampler with optional latent inpainting mask support. "
+                "Denoises only the masked area (white=1.0) and preserves the rest untouched; "
+                "invert_mask appears automatically when a mask is connected."
+            ),
+            inputs=[
+                io.Model.Input("model"),
+                io.Int.Input(
+                    "seed",
+                    default=0,
+                    min=0,
+                    max=0xffffffffffffffff,
+                    control_after_generate=True,
+                ),
+                io.Int.Input("steps", default=12, min=1, max=10000),
+                io.Float.Input("cfg", default=1.0, min=0.0, max=100.0, step=0.1, round=0.01),
+                io.Combo.Input(
+                    "sampler_name",
+                    options=comfy.samplers.KSampler.SAMPLERS,
+                    default="euler",
+                ),
+                io.Combo.Input(
+                    "scheduler",
+                    options=comfy.samplers.KSampler.SCHEDULERS,
+                    default="simple",
+                ),
+                io.Conditioning.Input("positive"),
+                io.Conditioning.Input("negative"),
+                io.Latent.Input("latent_image"),
+                io.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="Optional latent denoise mask (white=1.0 edits masked area, black=0.0 preserves original latent).",
+                ),
+                io.Boolean.Input(
+                    "invert_mask",
+                    default=False,
+                    optional=True,
+                    tooltip="Invert the connected mask so everything outside the white region is denoised instead.",
+                ),
+                io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
+                BabulKSampler._babul_math_input(),
+            ],
+            outputs=[
+                io.Latent.Output(display_name="LATENT"),
+            ],
+        )
+
+    @classmethod
+    def _prepare_latent_with_mask(
+        cls,
+        latent_image: dict,
+        mask: Optional[torch.Tensor],
+        invert_mask: bool,
+    ) -> dict:
+        if mask is None:
+            return latent_image
+
+        latent = latent_image.copy()
+        samples = latent["samples"]
+        m = mask.float()
+
+        if samples.ndim == 5:
+            # 5D video latent: [B, C, T, H, W]
+            if m.ndim == 2:
+                m = m.unsqueeze(0).unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 3:
+                if samples.shape[0] == 1 and m.shape[0] == samples.shape[2]:
+                    m = m.unsqueeze(0).unsqueeze(0)
+                else:
+                    m = m.unsqueeze(1).unsqueeze(1)
+            elif m.ndim == 4:
+                m = m[:, :1].unsqueeze(2)
+        else:
+            # 4D image latent: [B, C, H, W]
+            if m.ndim == 2:
+                m = m.unsqueeze(0).unsqueeze(0)
+            elif m.ndim == 3:
+                m = m.unsqueeze(1)
+            elif m.ndim == 4:
+                m = m[:, :1, :, :]
+
+        m = torch.clamp(m, 0.0, 1.0)
+        if invert_mask:
+            m = 1.0 - m
+
+        latent["noise_mask"] = m
+        return latent
+
+    @classmethod
+    def execute(
+        cls,
+        model,
+        seed: int,
+        steps: int,
+        cfg: float,
+        sampler_name: str,
+        scheduler: str,
+        positive,
+        negative,
+        latent_image,
+        denoise: float,
+        babul_math: dict,
         mask: Optional[torch.Tensor] = None,
         invert_mask: bool = False,
     ) -> io.NodeOutput:
-        patched_model = cls._patch_babul_math(model, babul_math, seed)
+        patched_model = BabulKSampler._patch_babul_math(model, babul_math, seed)
         prepared_latent = cls._prepare_latent_with_mask(latent_image, mask, invert_mask)
 
         out_latent = nodes.common_ksampler(
