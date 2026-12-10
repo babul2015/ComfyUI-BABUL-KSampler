@@ -14,6 +14,23 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
 | ![BABUL KSampler](https://github.com/user-attachments/assets/b2e01409-d35b-4918-89d9-c1d045997926) | ![BABUL KSampler Mask Connected](https://github.com/user-attachments/assets/4232f31c-b739-4511-bdbe-6bf754a884e8) | ![BABUL KSampler Mask Unconnected](https://github.com/user-attachments/assets/38b75af1-c5d3-4bbc-96a3-66c08816971c) |
 | *Standard node without mask clutter* | *`invert_mask` appears when wired* | *`invert_mask` stays hidden until wired* |
 
+| Node | Category | Purpose |
+| :--- | :--- | :--- |
+| **BABUL KSampler** | `BABUL/sampling` | V3 KSampler with optional `turbo_cfg1` and `cfg_guided` post-CFG detail math (`off` = 1:1 stock KSampler). |
+| **BABUL KSampler (Mask)** | `BABUL/sampling` | Same sampler with optional latent `mask` and dynamic `invert_mask` toggle (4D image & 5D video latents). |
+| **BABUL White Balance** | `BABUL/image` | Post-VAE Bradford LMS white balance and perceptual OKLab vibrance/saturation with Gaussian skin protection. |
+| **BABUL Shadow & Clarity** | `BABUL/image` | Post-VAE Guided-Filter backlit shadow recovery, halo-free clarity (dehaze), shadow denoise, and detail enhancement. |
+
+## Mask Conventions & Technical Notes
+
+- **Image Latent Masks:** Accepts `[H, W]`, `[B, H, W]`, `[B, 1, H, W]`, or `[B, H, W, 1]`.
+- **Video Latent Masks (5D):** Accepts `[H, W]`, `[B, H, W]`, `[T, H, W]`, `[B, 1, H, W]`, `[B, T, H, W]`, `[T, 1, H, W]` (single-video batch), or channel-first `[B, 1, T, H, W]`. White (`1.0`) denoises/edits; black (`0.0`) preserves.
+- **Sampler Behavior:** `turbo_lookahead` and `ema_beta` are automatically disabled on multi-evaluation / adaptive samplers (`heun`, `dpm_2`, `dpmpp_2s_ancestral`, `dpmpp_sde`, `dpm_adaptive`, etc.) while keeping all other modules active.
+- **Development Checks:**
+  ```bash
+  python -m py_compile nodes.py __init__.py
+  node --check web/babul_ksampler.js
+
 ## Features
 
 - **`turbo_cfg1` Mode (for `cfg = 1.0` single-pass models):**
