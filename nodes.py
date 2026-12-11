@@ -15,6 +15,7 @@ CFG-Zero* (optimal uncond scaling), Detail Daemon (sigma shifting idea).
 
 # SPDX-License-Identifier: MIT
 
+import inspect
 import logging
 import math
 from typing import Any, Optional, Union
@@ -32,7 +33,7 @@ import nodes
 from comfy.k_diffusion import sampling as k_diffusion_sampling
 from comfy_api.latest import io
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 __author__ = "babul2015"
 __license__ = "MIT"
 
@@ -166,10 +167,15 @@ _MULTI_EVAL_SAMPLERS = frozenset({
     "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp",
     "dpmpp_sde", "dpmpp_sde_gpu",
     "seeds_2", "seeds_3",
+    "exp_heun_2_x0", "exp_heun_2_x0_sde",
+    "sa_solver_pece",
     "restart",
 })
 
 _SCHEDULE_FREE_SAMPLERS = frozenset({"dpm_fast", "dpm_adaptive"})
+
+_FIX_EMPTY_PARAMS = frozenset(inspect.signature(comfy.sample.fix_empty_latent_channels).parameters)
+_LATENT_RATIO_KEYS = ("downscale_ratio_spacial", "downscale_ratio_temporal")
 
 _OKLAB_MATRIX_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _WB_MATRIX_CACHE: dict[tuple[float, float, str], torch.Tensor] = {}
@@ -220,8 +226,8 @@ def _prepare_image_mask(
     elif m.ndim == 3:
         m = m.unsqueeze(1)
     elif m.ndim == 4:
-        if m.shape[-1] == 1 and m.shape[1] != 1:
-            m = m.permute(0, 3, 1, 2)
+        if m.shape[-1] in (1, 3, 4) and m.shape[1] not in (1, 3, 4):
+            m = m.permute(0, 3, 1, 2)[:, :1, :, :]
         else:
             m = m[:, :1, :, :]
     else:
@@ -343,6 +349,9 @@ def _shape_spectral_noise(
 
     Suppresses low spatial frequencies (``radius <= cutoff``) so stochasticity adds fine
     skin/hair/fabric texture without shifting coarse pose, hands, or layout.
+
+    The result always has unit std per channel, so any amplitude scaling (``s_noise``) must be
+    applied by the caller *after* this function; scaling the input would be normalized away.
     """
     if cutoff <= 1e-4 or xi.ndim < 4 or xi.shape[-2] <= 2 or xi.shape[-1] <= 2:
         return xi
@@ -459,8 +468,8 @@ def sample_babul_spectral_sde(
                 eps_hat = (x - (1.0 - sigma_cur) * denoised_eff) / sigma_safe
                 r_step = (sigma_next / sigma_safe).clamp(0.0, 1.0)
                 alpha_t = (1.0 - r_step.pow(2.0 * eta_t)).clamp(0.0, _SOLVER_FLOW_ALPHA_MAX)
-                xi = _shape_spectral_noise(
-                    noise_sampler(sigma_cur, sigma_next) * s_noise, spectral_cutoff, mask_cache
+                xi = s_noise * _shape_spectral_noise(
+                    noise_sampler(sigma_cur, sigma_next), spectral_cutoff, mask_cache
                 )
                 eps_next = torch.sqrt(1.0 - alpha_t) * eps_hat + torch.sqrt(alpha_t) * xi
                 x = (1.0 - sigma_next) * denoised_eff + sigma_next * eps_next
@@ -481,8 +490,8 @@ def sample_babul_spectral_sde(
                 h_down = torch.log(sigma_cur.clamp(min=_SIGMA_EPS) / sigma_down.clamp(min=_SIGMA_EPS))
                 x = (sigma_down / sigma_cur.clamp(min=_SIGMA_EPS)) * x - (-h_down).expm1() * denoised_eff
                 if sigma_up > _SIGMA_EPS:
-                    xi = _shape_spectral_noise(
-                        noise_sampler(sigma_cur, sigma_next) * s_noise, spectral_cutoff, mask_cache
+                    xi = s_noise * _shape_spectral_noise(
+                        noise_sampler(sigma_cur, sigma_next), spectral_cutoff, mask_cache
                     )
                     x = x + xi * sigma_up
 
@@ -576,9 +585,14 @@ class _BabulGuidance:
     def _advance(self, step_idx: int, cur_sigma: float) -> bool:
         """Return True when this model call starts a new sampler step."""
         if step_idx >= 0:
-            if self._last_idx is not None and step_idx < self._last_idx and self.history_ok:
+            # A single-evaluation sampler visits every schedule index exactly once and in order.
+            # Repeated or earlier indices indicate multi-eval steps or restarts; disable history.
+            if self._last_idx is not None and step_idx <= self._last_idx and self.history_ok:
                 self.history_ok = False
-                log.warning("Sampler revisits earlier steps; disabling history based features.")
+                log.warning(
+                    "Sampler evaluates the model more than once per step or revisits earlier "
+                    "steps; disabling history based features (turbo_lookahead, ema_beta)."
+                )
             new = self._last_idx is None or step_idx != self._last_idx
             self._last_idx = step_idx
             return new
@@ -1071,6 +1085,20 @@ def _sampler_inputs(with_mask: bool) -> list[Any]:
     return inputs
 
 
+def _fix_empty_latent_channels(model: Any, latent_image: dict[str, Any]) -> torch.Tensor:
+    """Mirror stock ``common_ksampler``: forward latent downscale ratios when supported."""
+    kwargs = {k: latent_image.get(k) for k in _LATENT_RATIO_KEYS if k in _FIX_EMPTY_PARAMS}
+    return comfy.sample.fix_empty_latent_channels(model, latent_image["samples"], **kwargs)
+
+
+def _without_ratio_keys(latent_image: dict[str, Any]) -> dict[str, Any]:
+    """Shallow-copy a latent dict without the transient ratio keys."""
+    out = latent_image.copy()
+    for key in _LATENT_RATIO_KEYS:
+        out.pop(key, None)
+    return out
+
+
 def _run_custom_spectral_solver(
     patched_model: Any,
     seed_u64: int,
@@ -1084,7 +1112,7 @@ def _run_custom_spectral_solver(
     solver_opts: dict[str, Any],
 ) -> dict[str, Any]:
     if denoise <= 0.0:
-        return latent_image
+        return _without_ratio_keys(latent_image)
 
     model_sampling = patched_model.get_model_object("model_sampling")
     is_flow = _is_flow_model_sampling(model_sampling)
@@ -1097,9 +1125,9 @@ def _run_custom_spectral_solver(
         sigmas = sigmas[-(steps + 1):]
 
     if sigmas.numel() < 2:
-        return latent_image
+        return _without_ratio_keys(latent_image)
 
-    latent_samples = comfy.sample.fix_empty_latent_channels(patched_model, latent_image["samples"])
+    latent_samples = _fix_empty_latent_channels(patched_model, latent_image)
     batch_inds = latent_image.get("batch_index", None)
     noise = comfy.sample.prepare_noise(latent_samples, seed_u64, batch_inds)
     noise_mask = latent_image.get("noise_mask", None)
@@ -1133,7 +1161,7 @@ def _run_custom_spectral_solver(
         disable_pbar=disable_pbar,
         seed=seed_u64,
     )
-    out = latent_image.copy()
+    out = _without_ratio_keys(latent_image)
     out["samples"] = samples
     return out
 
@@ -1323,7 +1351,7 @@ class BabulKSamplerMask(io.ComfyNode):
             elif m.ndim == 3:
                 m = m.unsqueeze(1)
             elif m.ndim == 4:
-                if m.shape[-1] == 1 and m.shape[1] != 1:
+                if m.shape[-1] in (1, 3, 4) and m.shape[1] not in (1, 3, 4):
                     m = m.permute(0, 3, 1, 2)
                 if m.shape[1] != 1:
                     m = m[:, :1, :, :]
@@ -1445,8 +1473,8 @@ class BabulWhiteBalance(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "highlight_protection", default=0.80, min=0.00, max=1.00, step=0.05,
-                    tooltip="Soft shoulder above 0.85 linear that rolls white-balance overshoot into the displayable range "
-                            "instead of hard-clipping it (0 = hard clip). Neutral white stays pure white.",
+                    tooltip="Soft shoulder above 0.85 linear that rolls white-balance overshoot into [0, 1] "
+                            "instead of hard-clipping (0 = hard clip; neutral white shifts only when temperature/tint != 0).",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -1811,8 +1839,10 @@ class BabulShadowClarity(io.ComfyNode):
         if x.shape[-2] <= 1 or x.shape[-1] <= 1:
             return x
         r = max(1, min(radius, x.shape[-2] - 1, x.shape[-1] - 1))
+        k = 2 * r + 1
         padded = F.pad(x, (r, r, r, r), mode="reflect")
-        return F.avg_pool2d(padded, kernel_size=2 * r + 1, stride=1)
+        horizontal = F.avg_pool2d(padded, kernel_size=(1, k), stride=1)
+        return F.avg_pool2d(horizontal, kernel_size=(k, 1), stride=1)
 
     @classmethod
     def _guided_filter(cls, guide: torch.Tensor, radius: int, eps: float) -> torch.Tensor:
