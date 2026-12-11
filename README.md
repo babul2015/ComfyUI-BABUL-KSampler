@@ -58,7 +58,6 @@ Full changelogs, technical breakdowns, and parameter guides are maintained per r
 | :---: | :--- |
 | **[v2.4.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0)** | **`babul_spectral_sde` Custom Solver** (`1x` speed, FFT noise shaping) — [Parameter Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0#parameter-guide-custom_solver-settings-explained) |
 | **[v2.3.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0)** | **`BABUL Shadow & Clarity`** active `highlights` control & `highlight_protection` fix |
-| **[v2.2.1](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.2.1)** | **`BABUL Shadow & Clarity`** node, 5D video masking & stability fixes |
 | **[v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)** | **`BABUL White Balance`** (Bradford LMS + OKLab `vibrance` & `saturation`) |
 | **[v2.0.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0)** | **`BABUL KSampler (Mask)`** & dynamic `invert_mask` UI |
  
