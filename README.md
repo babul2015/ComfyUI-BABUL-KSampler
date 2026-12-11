@@ -50,12 +50,17 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
 - **`off` Mode:**
   - Bypasses all patching and runs identically to ComfyUI's built-in `KSampler` for exact A/B comparisons.
 
-- **`custom_solver` (`babul_spectral_sde`):** Optional `1x`-speed custom ODE/SDE solver (`Flow AB2` / `DPM-Solver++ 2M` with FFT high-pass–shaped stochasticity) for organic low-step textures without `seeds_3` speed loss or composition drift.  
-  Read the full **[Parameter Guide (`custom_solver` Settings Explained)](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0#parameter-guide-custom_solver-settings-explained)** · **[Latest Release Notes](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/latest)**
+## Releases & Parameter Guides
 
-- **Included Post-Processing Nodes (`BABUL/image`):**
-  - **`BABUL White Balance`:** Bradford LMS white balance + OKLab `vibrance` / `saturation` with Gaussian skin protection ([v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)).
-  - **`BABUL Shadow & Clarity`:** Halo-free Guided Filter backlit shadow recovery, active `highlights`, `clarity`, and `shadow_denoise` ([v2.3.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0)).
+Full changelogs, technical breakdowns, and parameter guides are maintained per release (**[Latest Release](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/latest)**):
+
+| Version | Highlights & Full Guide |
+| :---: | :--- |
+| **[v2.4.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0)** | **`babul_spectral_sde` Custom Solver** (`1x` speed, FFT noise shaping) — [Parameter Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0#parameter-guide-custom_solver-settings-explained) |
+| **[v2.3.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0)** | **`BABUL Shadow & Clarity`** active `highlights` control & `highlight_protection` fix |
+| **[v2.2.1](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.2.1)** | **`BABUL Shadow & Clarity`** node, 5D video masking & stability fixes |
+| **[v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)** | **`BABUL White Balance`** (Bradford LMS + OKLab `vibrance` & `saturation`) |
+| **[v2.0.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0)** | **`BABUL KSampler (Mask)`** & dynamic `invert_mask` UI |
  
 ### Available Nodes
 - **`BABUL KSampler`:** Clean, mask-free sampler node (100% backward-compatible with existing workflows).
