@@ -17,11 +17,9 @@ function hasMaskLink(node) {
 }
 
 function syncInvertMaskVisibility(node) {
-    // FIX: Guard against deleted/unmounted nodes during deferred callbacks.
     if (!node?.graph || !isTargetNode(node) || !node.widgets) return;
 
     const invertWidget = node.widgets.find((w) => w.name === "invert_mask");
-    // FIX: Do not hide or alter computeSize if invert_mask was converted to an input socket.
     if (!invertWidget || invertWidget.type === "converted-widget") return;
 
     const show = hasMaskLink(node);
@@ -61,33 +59,34 @@ app.registerExtension({
     nodeCreated(node) {
         if (!isTargetNode(node)) return;
 
+        const scheduleSync = () => requestAnimationFrame(() => syncInvertMaskVisibility(node));
+
         const origOnConnectionsChange = node.onConnectionsChange;
         node.onConnectionsChange = function (...args) {
             const res = origOnConnectionsChange?.apply(this, args);
-            queueMicrotask(() => syncInvertMaskVisibility(this));
-            setTimeout(() => syncInvertMaskVisibility(this), 0);
+            scheduleSync();
             return res;
         };
 
         const origOnConfigure = node.onConfigure;
         node.onConfigure = function (...args) {
             const res = origOnConfigure?.apply(this, args);
-            queueMicrotask(() => syncInvertMaskVisibility(this));
-            setTimeout(() => syncInvertMaskVisibility(this), 0);
+            scheduleSync();
             return res;
         };
 
-        const babulMathWidget = node.widgets?.find((w) => w.name === "babul_math");
-        if (babulMathWidget) {
-            const origCb = babulMathWidget.callback;
-            babulMathWidget.callback = function (...args) {
-                const res = origCb?.apply(this, args);
-                setTimeout(() => syncInvertMaskVisibility(node), 0);
-                return res;
-            };
+        for (const comboName of ["babul_math", "custom_solver"]) {
+            const comboWidget = node.widgets?.find((w) => w.name === comboName);
+            if (comboWidget) {
+                const origCb = comboWidget.callback;
+                comboWidget.callback = function (...args) {
+                    const res = origCb?.apply(this, args);
+                    scheduleSync();
+                    return res;
+                };
+            }
         }
 
-        queueMicrotask(() => syncInvertMaskVisibility(node));
-        setTimeout(() => syncInvertMaskVisibility(node), 0);
+        scheduleSync();
     },
 });
