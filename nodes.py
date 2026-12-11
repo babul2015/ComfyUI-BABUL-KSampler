@@ -2,15 +2,15 @@
 
 Nodes
 -----
-* BABUL KSampler         - KSampler with optional x0-space / CFG-space detail math.
+* BABUL KSampler         - KSampler with optional custom Spectral Flow/RES-SDE solver & detail math.
 * BABUL KSampler (Mask)  - same, with an optional latent denoise mask.
 * BABUL White Balance    - Bradford white balance + OKLab vibrance / saturation.
 * BABUL Shadow & Clarity - Guided-filter backlit shadow recovery, active highlights, clarity, and shadow denoise.
 
 Credits / inspirations: Bjorn Ottosson (OKLab), Bradford chromatic adaptation,
 Kim et al. Planckian-locus approximation, He et al. Guided Filter,
-APG (adaptive projected guidance), CFG-Zero* (optimal uncond scaling),
-Detail Daemon (sigma shifting idea).
+DPM-Solver++ 2M / Exponential SDEs, APG (adaptive projected guidance),
+CFG-Zero* (optimal uncond scaling), Detail Daemon (sigma shifting idea).
 """
 
 # SPDX-License-Identifier: MIT
@@ -21,13 +21,18 @@ from typing import Any, Optional, Union
 
 import torch
 import torch.nn.functional as F
+from tqdm.auto import trange
 
 import comfy.model_sampling
+import comfy.sample
 import comfy.samplers
+import comfy.utils
+import latent_preview
 import nodes
+from comfy.k_diffusion import sampling as k_diffusion_sampling
 from comfy_api.latest import io
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 __author__ = "babul2015"
 __license__ = "MIT"
 
@@ -68,10 +73,14 @@ _SHIFT_REM_SPAN = 0.75
 _SHIFT_SCALE_MIN = 0.70
 _SHIFT_SCALE_MAX = 1.30
 
-# Band-pass FFT constants
+# Band-pass FFT & Spectral Solver constants
 _FFT_RISE_WIDTH = 0.35
 _FFT_FALL_TOP = 1.15
 _FFT_FALL_WIDTH = 0.30
+_SOLVER_HP_RAMP = 0.15
+_SOLVER_ETA_RAMP = 0.12
+_SOLVER_KAPPA_MAX = 0.75
+_SOLVER_FLOW_ALPHA_MAX = 0.95
 _MAX_MASK_CACHE = 32
 _MAX_WB_CACHE = 64
 
@@ -232,7 +241,7 @@ def _prepare_image_mask(
 
 
 # --------------------------------------------------------------------------- #
-# Schedule & FFT helpers
+# Schedule, FFT & Custom Spectral Flow/RES-SDE Solver
 # --------------------------------------------------------------------------- #
 class _ScheduleTracker:
     """Maps the current sigma to remaining progress (1.0 first step -> 0.0 last step)."""
@@ -323,6 +332,163 @@ class _BandPass:
             return self._filter(t_f32.cpu(), boost, radius_start).to(
                 device=tensor.device, dtype=torch.float32
             )
+
+
+def _shape_spectral_noise(
+    xi: torch.Tensor,
+    cutoff: float,
+    mask_cache: dict[tuple[int, int, str, float], torch.Tensor],
+) -> torch.Tensor:
+    """High-pass shape SDE noise in 2D FFT space and normalize variance back to unit std.
+
+    Suppresses low spatial frequencies (``radius <= cutoff``) so stochasticity adds fine
+    skin/hair/fabric texture without shifting coarse pose, hands, or layout.
+    """
+    if cutoff <= 1e-4 or xi.ndim < 4 or xi.shape[-2] <= 2 or xi.shape[-1] <= 2:
+        return xi
+
+    h, w = xi.shape[-2], xi.shape[-1]
+
+    def _run_hp(t: torch.Tensor) -> torch.Tensor:
+        key = (h, w, str(t.device), round(cutoff, 4))
+        hp_mask = mask_cache.get(key)
+        if hp_mask is None:
+            if len(mask_cache) >= _MAX_MASK_CACHE:
+                mask_cache.pop(next(iter(mask_cache)))
+            cy, cx = h // 2, w // 2
+            yy = torch.arange(h, device=t.device, dtype=torch.float32).view(-1, 1) - cy
+            xx = torch.arange(w, device=t.device, dtype=torch.float32).view(1, -1) - cx
+            radius = torch.sqrt((yy / max(cy, 1)) ** 2 + (xx / max(cx, 1)) ** 2)
+            hp_mask = torch.clamp((radius - cutoff) / _SOLVER_HP_RAMP, 0.0, 1.0)
+            mask_cache[key] = hp_mask
+
+        freq = torch.fft.fftshift(torch.fft.fft2(t, norm="ortho"), dim=(-2, -1))
+        shaped = torch.fft.ifft2(torch.fft.ifftshift(freq * hp_mask, dim=(-2, -1)), norm="ortho").real
+        hp_std = shaped.std(dim=(-2, -1), keepdim=True, correction=0).clamp(min=_STD_EPS)
+        return shaped / hp_std
+
+    t_f32 = xi if xi.dtype == torch.float32 else xi.float()
+    try:
+        out = _run_hp(t_f32)
+    except RuntimeError as err:
+        oom_cls = getattr(torch, "OutOfMemoryError", ())
+        is_oom = (isinstance(err, oom_cls) if oom_cls else False) or "out of memory" in str(err).lower()
+        if xi.device.type == "cpu" or is_oom:
+            raise
+        log.warning("Spectral noise shaping failed on %s (%s); falling back to CPU.", xi.device, err)
+        out = _run_hp(t_f32.cpu()).to(device=xi.device, dtype=torch.float32)
+
+    return out if out.dtype == xi.dtype else out.to(dtype=xi.dtype)
+
+
+@torch.no_grad()
+def sample_babul_spectral_sde(
+    model: Any,
+    x: torch.Tensor,
+    sigmas: torch.Tensor,
+    extra_args: Optional[dict[str, Any]] = None,
+    callback: Optional[Any] = None,
+    disable: Optional[bool] = None,
+    noise_sampler: Optional[Any] = None,
+    eta: float = 0.35,
+    solver_order: str = "2nd_order",
+    spectral_cutoff: float = 0.25,
+    eta_start: float = 0.85,
+    eta_end: float = 0.15,
+    s_noise: float = 1.00,
+    is_flow: bool = False,
+) -> torch.Tensor:
+    """Single-eval-per-step 2nd-order multistep + frequency-shaped windowed SDE solver.
+
+    Combines 2nd-order multistep curvature (Flow AB2 for CONST/Flow models, DPM-Solver++ 2M
+    for EDM/EPS/V-Pred models) with variance-preserving windowed stochasticity whose low
+    spatial frequencies can be locked via ``spectral_cutoff``.
+    """
+    extra_args = {} if extra_args is None else extra_args
+    if noise_sampler is None:
+        noise_sampler = k_diffusion_sampling.default_noise_sampler(x, seed=extra_args.get("seed"))
+
+    s_in = x.new_ones([x.shape[0]])
+    num_steps = max(len(sigmas) - 1, 0)
+    old_denoised: Optional[torch.Tensor] = None
+    mask_cache: dict[tuple[int, int, str, float], torch.Tensor] = {}
+
+    for i in trange(num_steps, disable=disable):
+        sigma_cur = sigmas[i]
+        sigma_next = sigmas[i + 1]
+
+        denoised = model(x, sigma_cur * s_in, **extra_args)
+        if callback is not None:
+            callback({
+                "x": x,
+                "i": i,
+                "sigma": sigma_cur,
+                "sigma_hat": sigma_cur,
+                "denoised": denoised,
+            })
+
+        if sigma_next == 0:
+            x = denoised
+            break
+
+        # 2nd-order variable-step multistep extrapolation (1 model eval/step)
+        if solver_order == "2nd_order" and old_denoised is not None and i > 0:
+            if is_flow:
+                denom = (sigmas[i - 1] - sigma_cur).clamp(min=1e-5)
+                kappa = ((sigma_cur - sigma_next) / (2.0 * denom)).clamp(0.0, _SOLVER_KAPPA_MAX)
+            else:
+                h_cur = torch.log(sigma_cur.clamp(min=_SIGMA_EPS) / sigma_next.clamp(min=_SIGMA_EPS)).clamp(min=_SIGMA_EPS)
+                h_prev = torch.log(sigmas[i - 1].clamp(min=_SIGMA_EPS) / sigma_cur.clamp(min=_SIGMA_EPS)).clamp(min=_SIGMA_EPS)
+                kappa = (h_cur / (2.0 * h_prev)).clamp(0.0, _SOLVER_KAPPA_MAX)
+            denoised_eff = denoised + kappa * (denoised - old_denoised)
+        else:
+            denoised_eff = denoised
+
+        # Windowed eta schedule: keeps initial composition and final detail cleanup clean
+        rem = 1.0 - (i / max(num_steps - 1, 1))
+        if eta <= 1e-5 or eta_start <= eta_end or rem > eta_start or rem <= eta_end:
+            eta_t = 0.0
+        else:
+            ramp_in = min(1.0, (eta_start - rem) / _SOLVER_ETA_RAMP)
+            ramp_out = min(1.0, (rem - eta_end) / _SOLVER_ETA_RAMP)
+            eta_t = eta * ramp_in * ramp_out
+
+        if is_flow:
+            if eta_t > 1e-5:
+                sigma_safe = sigma_cur.clamp(min=1e-5)
+                eps_hat = (x - (1.0 - sigma_cur) * denoised_eff) / sigma_safe
+                r_step = (sigma_next / sigma_safe).clamp(0.0, 1.0)
+                alpha_t = (1.0 - r_step.pow(2.0 * eta_t)).clamp(0.0, _SOLVER_FLOW_ALPHA_MAX)
+                xi = _shape_spectral_noise(
+                    noise_sampler(sigma_cur, sigma_next) * s_noise, spectral_cutoff, mask_cache
+                )
+                eps_next = torch.sqrt(1.0 - alpha_t) * eps_hat + torch.sqrt(alpha_t) * xi
+                x = (1.0 - sigma_next) * denoised_eff + sigma_next * eps_next
+            else:
+                r_step = sigma_next / sigma_cur.clamp(min=1e-5)
+                x = r_step * x + (1.0 - r_step) * denoised_eff
+        else:
+            if eta_t > 1e-5:
+                sigma_down, sigma_up = k_diffusion_sampling.get_ancestral_step(
+                    sigma_cur, sigma_next, eta=eta_t
+                )
+            else:
+                sigma_down, sigma_up = sigma_next, sigma_next.new_zeros(())
+
+            if sigma_down == 0:
+                x = denoised_eff
+            else:
+                h_down = torch.log(sigma_cur.clamp(min=_SIGMA_EPS) / sigma_down.clamp(min=_SIGMA_EPS))
+                x = (sigma_down / sigma_cur.clamp(min=_SIGMA_EPS)) * x - (-h_down).expm1() * denoised_eff
+                if sigma_up > _SIGMA_EPS:
+                    xi = _shape_spectral_noise(
+                        noise_sampler(sigma_cur, sigma_next) * s_noise, spectral_cutoff, mask_cache
+                    )
+                    x = x + xi * sigma_up
+
+        old_denoised = denoised
+
+    return x
 
 
 def _lock_channel_mean(orig: torch.Tensor, modified: torch.Tensor) -> torch.Tensor:
@@ -543,7 +709,6 @@ class _BabulGuidance:
         global_dims = tuple(range(1, c.ndim))
         norm_dims = tuple(range(2, c.ndim)) if (self.is_flow and c.ndim >= 4) else global_dims
 
-        # 1) Least-squares uncond scaling in noise/velocity space
         if ols_alpha > 0.0:
             x_in = args["input"].float()
             n_c = x_in - c
@@ -558,7 +723,6 @@ class _BabulGuidance:
 
         diff = c - u_eff
 
-        # 2) Step-windowed EMA of the guidance difference
         eff_beta = ema_beta * min(1.0, max(0.0, (rem - _CFG_EMA_END_REM) / _CFG_EMA_RAMP_SPAN))
         if self.history_ok and eff_beta > _EPS:
             if self.ema is None or self.ema.shape != diff.shape:
@@ -572,7 +736,6 @@ class _BabulGuidance:
         else:
             diff_fb = diff
 
-        # 3) Orthogonal projection (damp component parallel to conditional prediction)
         if abs(eta - 1.0) > 1e-5:
             c_unit = c / (torch.linalg.vector_norm(c, dim=global_dims, keepdim=True) + _NORM_EPS)
             parallel = (diff_fb * c_unit).sum(dim=global_dims, keepdim=True) * c_unit
@@ -580,10 +743,8 @@ class _BabulGuidance:
         else:
             diff_proj = diff_fb
 
-        # 4) Band-pass FFT boost of guidance difference
         diff_proj = self.bandpass.boost(diff_proj, 1.0 + (detail_boost - 1.0) * env, 0.20)
 
-        # 5) Relative RMS cap
         if rms_ratio > 0.0:
             c_rms = torch.sqrt(torch.mean(c * c, dim=norm_dims, keepdim=True) + _NORM_EPS).clamp(min=_EPS)
             d_rms = torch.sqrt(torch.mean(diff_proj * diff_proj, dim=norm_dims, keepdim=True) + _NORM_EPS)
@@ -599,7 +760,6 @@ class _BabulGuidance:
                 rem, is_last, noise, cur_sigma,
             )
 
-        # 6) Mean-preserving std matching against conditional prediction (x0 space)
         if rescale_phi > 0.0:
             ro_pos = c.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
             ro_cfg = out.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
@@ -611,18 +771,18 @@ class _BabulGuidance:
         return self._finish(denoised, out)
 
 
-def _parse_babul_math(value: Any) -> tuple[str, dict[str, Any]]:
-    """Parse DynamicCombo value into ``(mode, options)``."""
+def _parse_combo(value: Any, key: str, default: str) -> tuple[str, dict[str, Any]]:
+    """Parse DynamicCombo value into ``(selected_key, options_dict)``."""
     if value is None:
-        return "off", {}
+        return default, {}
     if isinstance(value, str):
         return value, {}
     if not isinstance(value, dict):
-        raise ValueError("BABUL KSampler: 'babul_math' must be a DynamicCombo mapping or mode string.")
-    mode = value.get("babul_math", "off")
-    if not isinstance(mode, str):
-        raise ValueError("BABUL KSampler: 'babul_math' mode must be a string.")
-    return mode, value
+        raise ValueError(f"BABUL KSampler: '{key}' must be a DynamicCombo mapping or mode string.")
+    selected = value.get(key, default)
+    if not isinstance(selected, str):
+        raise ValueError(f"BABUL KSampler: '{key}' mode must be a string.")
+    return selected, value
 
 
 def _validate_sampler_inputs(
@@ -685,11 +845,18 @@ def _validate_widget_inputs(**kwargs: Any) -> Union[bool, str]:
         return f"Invalid scheduler: {kwargs['scheduler']}"
     if "babul_math" in kwargs:
         try:
-            mode, _ = _parse_babul_math(kwargs["babul_math"])
+            mode, _ = _parse_combo(kwargs["babul_math"], "babul_math", "off")
         except (TypeError, ValueError) as exc:
             return str(exc)
         if mode not in ("off", "turbo_cfg1", "cfg_guided"):
             return f"Invalid babul_math mode: {mode}"
+    if "custom_solver" in kwargs:
+        try:
+            solver_mode, _ = _parse_combo(kwargs["custom_solver"], "custom_solver", "use_sampler_name")
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+        if solver_mode not in ("use_sampler_name", "babul_spectral_sde"):
+            return f"Invalid custom_solver mode: {solver_mode}"
     return True
 
 
@@ -716,7 +883,7 @@ def _is_flow_model_sampling(model_sampling: Any) -> bool:
 
 
 def _patch_babul_math(model: Any, babul_math: Any, seed: int, cfg: float, sampler_name: str) -> Any:
-    mode, opts = _parse_babul_math(babul_math)
+    mode, opts = _parse_combo(babul_math, "babul_math", "off")
     if mode == "off":
         return model
     if mode not in ("turbo_cfg1", "cfg_guided"):
@@ -836,6 +1003,41 @@ def _babul_math_input() -> io.DynamicCombo.Input:
     )
 
 
+def _custom_solver_input() -> io.DynamicCombo.Input:
+    return io.DynamicCombo.Input(
+        "custom_solver",
+        options=[
+            io.DynamicCombo.Option("use_sampler_name", []),
+            io.DynamicCombo.Option("babul_spectral_sde", [
+                io.Combo.Input(
+                    "solver_order", options=["2nd_order", "1st_order"], default="2nd_order",
+                    tooltip="Multistep solver order (only 1 model evaluation per step; 3x faster than seeds_3).",
+                ),
+                io.Float.Input(
+                    "eta", default=0.35, min=0.00, max=1.50, step=0.05,
+                    tooltip="Stochasticity strength inside the active window (0.0 = deterministic ODE, 0.35 = organic texture).",
+                ),
+                io.Float.Input(
+                    "spectral_cutoff", default=0.25, min=0.00, max=0.60, step=0.05,
+                    tooltip="Locks low spatial frequencies up to this radius so SDE noise adds pores/hair/fabric without shifting pose or layout (0.0 = white noise).",
+                ),
+                io.Float.Input(
+                    "eta_start", default=0.85, min=0.10, max=1.00, step=0.05,
+                    tooltip="Remaining progress below which stochasticity turns on (preserves initial layout above this threshold).",
+                ),
+                io.Float.Input(
+                    "eta_end", default=0.15, min=0.00, max=0.90, step=0.05,
+                    tooltip="Remaining progress below which eta returns to 0.0 (deterministic final detail cleanup).",
+                ),
+                io.Float.Input(
+                    "s_noise", default=1.00, min=0.80, max=1.20, step=0.02,
+                    tooltip="Fresh noise amplitude multiplier.",
+                ),
+            ]),
+        ],
+    )
+
+
 def _sampler_inputs(with_mask: bool) -> list[Any]:
     """Input list shared by both sampler nodes (order matters for saved workflows)."""
     inputs: list[Any] = [
@@ -864,8 +1066,76 @@ def _sampler_inputs(with_mask: bool) -> list[Any]:
     inputs += [
         io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
         _babul_math_input(),
+        _custom_solver_input(),
     ]
     return inputs
+
+
+def _run_custom_spectral_solver(
+    patched_model: Any,
+    seed_u64: int,
+    steps: int,
+    cfg: float,
+    scheduler: str,
+    positive: Any,
+    negative: Any,
+    latent_image: dict[str, Any],
+    denoise: float,
+    solver_opts: dict[str, Any],
+) -> dict[str, Any]:
+    if denoise <= 0.0:
+        return latent_image
+
+    model_sampling = patched_model.get_model_object("model_sampling")
+    is_flow = _is_flow_model_sampling(model_sampling)
+
+    if denoise > 0.9999:
+        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, steps).cpu()
+    else:
+        total_steps = max(steps, int(steps / denoise))
+        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, total_steps).cpu()
+        sigmas = sigmas[-(steps + 1):]
+
+    if sigmas.numel() < 2:
+        return latent_image
+
+    latent_samples = comfy.sample.fix_empty_latent_channels(patched_model, latent_image["samples"])
+    batch_inds = latent_image.get("batch_index", None)
+    noise = comfy.sample.prepare_noise(latent_samples, seed_u64, batch_inds)
+    noise_mask = latent_image.get("noise_mask", None)
+    callback = latent_preview.prepare_callback(patched_model, sigmas.shape[-1] - 1)
+    disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
+
+    sampler_obj = comfy.samplers.KSAMPLER(
+        sample_babul_spectral_sde,
+        extra_options={
+            "eta": float(solver_opts.get("eta", 0.35)),
+            "solver_order": str(solver_opts.get("solver_order", "2nd_order")),
+            "spectral_cutoff": float(solver_opts.get("spectral_cutoff", 0.25)),
+            "eta_start": float(solver_opts.get("eta_start", 0.85)),
+            "eta_end": float(solver_opts.get("eta_end", 0.15)),
+            "s_noise": float(solver_opts.get("s_noise", 1.00)),
+            "is_flow": is_flow,
+        },
+    )
+
+    samples = comfy.sample.sample_custom(
+        patched_model,
+        noise,
+        cfg,
+        sampler_obj,
+        sigmas,
+        positive,
+        negative,
+        latent_samples,
+        noise_mask=noise_mask,
+        callback=callback,
+        disable_pbar=disable_pbar,
+        seed=seed_u64,
+    )
+    out = latent_image.copy()
+    out["samples"] = samples
+    return out
 
 
 def _run_sampler(
@@ -880,15 +1150,29 @@ def _run_sampler(
     latent_image: dict[str, Any],
     denoise: float,
     babul_math: Any,
+    custom_solver: Any = None,
 ) -> dict[str, Any]:
     seed_u64, denoise_clamped = _validate_sampler_inputs(
         model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, denoise
     )
-    patched = _patch_babul_math(model, babul_math, seed_u64, cfg, sampler_name)
-    out = nodes.common_ksampler(
-        patched, seed_u64, steps, cfg, sampler_name, scheduler,
-        positive, negative, latent_image, denoise=denoise_clamped,
-    )[0]
+    solver_mode, solver_opts = _parse_combo(custom_solver, "custom_solver", "use_sampler_name")
+    if solver_mode not in ("use_sampler_name", "babul_spectral_sde"):
+        log.warning("Unknown custom_solver %r; falling back to sampler_name.", solver_mode)
+        solver_mode = "use_sampler_name"
+
+    effective_sampler = "babul_spectral_sde" if solver_mode == "babul_spectral_sde" else sampler_name
+    patched = _patch_babul_math(model, babul_math, seed_u64, cfg, effective_sampler)
+
+    if solver_mode == "babul_spectral_sde":
+        out = _run_custom_spectral_solver(
+            patched, seed_u64, steps, cfg, scheduler,
+            positive, negative, latent_image, denoise_clamped, solver_opts,
+        )
+    else:
+        out = nodes.common_ksampler(
+            patched, seed_u64, steps, cfg, sampler_name, scheduler,
+            positive, negative, latent_image, denoise=denoise_clamped,
+        )[0]
 
     out_samples = out.get("samples") if isinstance(out, dict) else None
     if torch.is_tensor(out_samples):
@@ -904,7 +1188,7 @@ def _run_sampler(
 # Nodes: samplers
 # --------------------------------------------------------------------------- #
 class BabulKSampler(io.ComfyNode):
-    """ComfyUI V3 KSampler with optional turbo_cfg1 and cfg_guided detail math."""
+    """ComfyUI V3 KSampler with optional custom Spectral Flow/RES-SDE solver & detail math."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -914,10 +1198,9 @@ class BabulKSampler(io.ComfyNode):
             display_name="BABUL KSampler",
             category=CATEGORY_SAMPLING,
             description=(
-                "Enhanced ComfyUI V3 KSampler featuring Band-Pass 2D FFT detail boosting, "
-                "noise-space OLS scaling, step-windowed EMA, orthogonal CFG projection, "
-                "x0-space std matching, trajectory extrapolation, micro_noise, and detail_sigma_shift. "
-                "Mode 'off' behaves like the stock KSampler."
+                "Enhanced ComfyUI V3 KSampler featuring optional custom 1x-speed Spectral Flow/RES-SDE solver "
+                "and post-CFG detail math (Band-Pass 2D FFT, OLS, EMA, orthogonal CFG, x0-space std matching). "
+                "Defaults ('off' + 'use_sampler_name') behave identically to the stock KSampler."
             ),
             inputs=_sampler_inputs(with_mask=False),
             outputs=[io.Latent.Output(display_name="LATENT")],
@@ -942,17 +1225,18 @@ class BabulKSampler(io.ComfyNode):
         latent_image: dict[str, Any],
         denoise: float,
         babul_math: Any,
+        custom_solver: Any = None,
     ) -> io.NodeOutput:
-        """Run sampling with optional BABUL guidance patches."""
+        """Run sampling with optional BABUL solver and guidance patches."""
         out = _run_sampler(
             model, seed, steps, cfg, sampler_name, scheduler,
-            positive, negative, latent_image, denoise, babul_math,
+            positive, negative, latent_image, denoise, babul_math, custom_solver,
         )
         return io.NodeOutput(out)
 
 
 class BabulKSamplerMask(io.ComfyNode):
-    """ComfyUI V3 KSampler with optional latent inpainting mask and dynamic invert toggle."""
+    """ComfyUI V3 KSampler with optional latent inpainting mask, dynamic invert toggle, and custom solver."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -962,7 +1246,7 @@ class BabulKSamplerMask(io.ComfyNode):
             display_name="BABUL KSampler (Mask)",
             category=CATEGORY_SAMPLING,
             description=(
-                "BABUL KSampler with optional latent inpainting mask support. "
+                "BABUL KSampler with optional latent inpainting mask support and custom Spectral Flow/RES-SDE solver. "
                 "Denoises only the masked area (white=1.0) and preserves the rest untouched; "
                 "invert_mask is shown only while a mask is connected."
             ),
@@ -1072,12 +1356,13 @@ class BabulKSamplerMask(io.ComfyNode):
         babul_math: Any,
         mask: Optional[torch.Tensor] = None,
         invert_mask: bool = False,
+        custom_solver: Any = None,
     ) -> io.NodeOutput:
         """Prepare optional latent mask and run BABUL sampling."""
         latent = cls._prepare_latent_with_mask(latent_image, mask, bool(invert_mask))
         out = _run_sampler(
             model, seed, steps, cfg, sampler_name, scheduler,
-            positive, negative, latent, denoise, babul_math,
+            positive, negative, latent, denoise, babul_math, custom_solver,
         )
         return io.NodeOutput(out)
 
@@ -1195,7 +1480,6 @@ class BabulWhiteBalance(io.ComfyNode):
 
     @staticmethod
     def _cct_to_xy(T: float) -> tuple[float, float]:
-        """Kim et al. cubic-spline approximation of the Planckian locus (1667-25000 K)."""
         T = max(_CCT_MIN, min(_CCT_MAX, T))
         if T <= 4000.0:
             x = -0.2661239e9 / (T ** 3) - 0.2343589e6 / (T ** 2) + 0.8776956e3 / T + 0.179910
@@ -1227,7 +1511,6 @@ class BabulWhiteBalance(io.ComfyNode):
 
     @classmethod
     def _build_bradford_matrix(cls, temperature: float, tint: float, device: torch.device) -> torch.Tensor:
-        """Compute and cache linear-sRGB adaptation matrix mapping D65 white to target CCT/Duv."""
         cache_key = (round(float(temperature), 4), round(float(tint), 4), str(device))
         cached = _WB_MATRIX_CACHE.get(cache_key)
         if cached is not None:
@@ -1615,8 +1898,6 @@ class BabulShadowClarity(io.ComfyNode):
             d_macro = y_clean - base_macro
             d_micro = y_clean - base_micro
 
-            # FIX: Compute shadow_recovery and highlights independently on base_macro so both
-            # tonal controls remain orthogonal and strictly monotonic without inversion.
             lift = 0.0
             if shadow_recovery > _EPS:
                 alpha = shadow_recovery * _SC_SHADOW_LIFT_GAIN
@@ -1651,8 +1932,6 @@ class BabulShadowClarity(io.ComfyNode):
                 detail_gate = torch.clamp((y_clean - _SC_DETAIL_GATE_MIN) / _SC_DETAIL_GATE_SPAN, 0.0, 1.0)
                 y_out = y_out + (detail_enhance * _SC_DETAIL_GAIN) * detail_gate * d_micro
 
-            # FIX: Allow clarity/detail overshoots above 1.0 up to _SC_Y_OUT_MAX so
-            # highlight_protection (_soft_shoulder) can rescue bright highlight texture instead of pre-clipping it.
             y_out = y_out.clamp(0.0, _SC_Y_OUT_MAX).permute(0, 2, 3, 1)
             y_lin_out = torch.pow(y_out, _SC_GAMMA)
 
