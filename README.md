@@ -1,10 +1,10 @@
 # ComfyUI-BABUL-KSampler
 
-An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to improve typography accuracy, fine texture sharpness, and color/contrast stability across both **CFG=1.0 Turbo/Flow** models (`MOSS-Image Turbo`, `Flux`, etc.) and **CFG>1.0** guided models (`SDXL`, `SD1.5`, `Pony`, `SD3.5`, video models).
+An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typography accuracy, micro-texture sharpness, atmospheric depth, and tonal/color stability across **CFG=1.0 Turbo/Flow** models (`MOSS-Image Turbo`, `Flux`, etc.) and **CFG>1.0** guided models (`SDXL`, `SD1.5`, `Pony`, `SD3.5`, video latents)—with **zero external `pip` dependencies**.
 
 ## Visual Comparison (MOSS-Image Turbo · CFG 1.0, 12 Steps)
 
-| Built-in KSampler | Built-in BABUL-KSampler (`turbo_cfg1`) |
+| Built-in KSampler | BABUL KSampler (`turbo_cfg1`) |
 | :---: | :---: |
 | <img width="381" height="202" alt="{C2DF6FCF-90B9-40F6-838F-27DB2AAE3E55}" src="https://github.com/user-attachments/assets/f8fb4ee1-b0a6-45a9-bc38-be75295f3214" /> | <img width="459" height="192" alt="{49AFE91B-72A3-410E-BB8F-EB3A07FD7CD4}" src="https://github.com/user-attachments/assets/776ed6aa-a007-483a-8502-7e5899e308eb" /> |
 | *Garbled text ("MNISA"), softer textures* | *Clean "NVIDIA" text & sharper details* |
@@ -14,29 +14,59 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
 | ![BABUL KSampler](https://github.com/user-attachments/assets/b2e01409-d35b-4918-89d9-c1d045997926) | ![BABUL KSampler Mask Connected](https://github.com/user-attachments/assets/4232f31c-b739-4511-bdbe-6bf754a884e8) | ![BABUL KSampler Mask Unconnected](https://github.com/user-attachments/assets/38b75af1-c5d3-4bbc-96a3-66c08816971c) |
 | *Standard node without mask clutter* | *`invert_mask` appears when wired* | *`invert_mask` stays hidden until wired* |
 
+---
+
+## Node Suite Overview
+
 | Node | Category | Purpose |
 | :--- | :--- | :--- |
-| **BABUL KSampler** | `BABUL/sampling` | V3 KSampler with optional `turbo_cfg1` and `cfg_guided` post-CFG detail math (`off` = 1:1 stock KSampler). |
-| **BABUL KSampler (Mask)** | `BABUL/sampling` | Same sampler with optional latent `mask` and dynamic `invert_mask` toggle (4D image & 5D video latents). |
-| **BABUL White Balance** | `BABUL/image` | Post-VAE Bradford LMS white balance and perceptual OKLab vibrance/saturation with Gaussian skin protection. |
-| **BABUL Shadow & Clarity** | `BABUL/image` | Post-VAE Guided-Filter backlit shadow recovery, halo-free clarity (dehaze), shadow denoise, and detail enhancement. |
+| **BABUL KSampler** | `BABUL/sampling` | V3 KSampler with `initial_noise`, `1x`-speed `babul_spectral_sde` solver, and `turbo_cfg1` / `cfg_guided` post-CFG math. Default settings delegate directly to stock `common_ksampler`. |
+| **BABUL KSampler (Mask)** | `BABUL/sampling` | Same sampling engine with optional latent `mask` and dynamic `invert_mask` toggle (4D image & 5D video latents). |
+| **BABUL KSampler (Advanced)** | `BABUL/sampling` | Multi-pass step-bounded sampler (`add_noise`, `start_at_step`, `end_at_step`, `return_with_leftover_noise`), optional `mask`, and full BABUL solver/spectral controls. |
+| **BABUL White Balance** | `BABUL/image` | Post-VAE Bradford LMS white balance, perceptual OKLab vibrance/saturation with Gaussian skin protection, optional mask, and internal blinking-LED `bypass` button. |
+| **BABUL Shadow & Clarity** | `BABUL/image` | Post-VAE Guided-Filter backlit shadow recovery, active `highlights`, halo-free clarity (dehaze), shadow denoise, optional mask, and internal blinking-LED `bypass` button. |
 
-## Mask Conventions & Technical Notes
+---
 
-- **Image Latent Masks:** Accepts `[H, W]`, `[B, H, W]`, `[B, 1, H, W]`, or `[B, H, W, 1]`.
-- **Video Latent Masks (5D):** Accepts `[H, W]`, `[B, H, W]`, `[T, H, W]`, `[B, 1, H, W]`, `[B, T, H, W]`, `[T, 1, H, W]` (single-video batch), or channel-first `[B, 1, T, H, W]`. White (`1.0`) denoises/edits; black (`0.0`) preserves.
-- **Sampler Behavior:** `turbo_lookahead` and `ema_beta` are automatically disabled on multi-evaluation / adaptive samplers (`heun`, `dpm_2`, `dpmpp_2s_ancestral`, `dpmpp_sde`, `dpm_adaptive`, etc.) while keeping all other modules active.
-- **Development Checks:**
-  ```bash
-  python -m py_compile nodes.py __init__.py
-  node --check web/babul_ksampler.js
+## Quick Decision Guide — What Should I Pick?
+
+### 1. Initial Noise Profiles (`initial_noise`)
+
+| Menu Option | Internal Slope ($\beta$) | What It Does & When to Pick It |
+| :--- | :---: | :--- |
+| **`Gaussian`** *(default)* | `0.00` | Standard ComfyUI starting noise (`prepare_noise` untouched). Best baseline for strict A/B comparisons. |
+| **`Organic Texture`** | `+0.20` | Adds subtle low-to-mid frequency correlation for richer organic scene depth without breaking layout. |
+| **`Soft Cinematic`** | `+0.35` | Encourages volumetric light feel, multi-plane depth, and smooth tonal transitions. |
+| **`Fine Detail`** | `-0.50` | Shifts energy gently toward higher spatial frequencies for crisper water ripples, fabric, and micro-surface detail while staying faithful to the base composition. |
+| **`Custom Spectral Slope`** | `-1.00` to `+0.60` | Continuous $\beta$ slider (`-0.60` to `+0.40` recommended; values above `+0.45` may alter composition on 128-ch Flow models). |
+
+### 2. Core Modules at a Glance
+- **`babul_math`:** Pick **`turbo_cfg1`** for `cfg = 1.0` single-pass models (`MOSS-Image Turbo`, `Flux` Turbo/Schnell); pick **`cfg_guided`** for `cfg > 1.0` models (`SDXL`, `SD1.5`, `SD3.5`); leave **`off`** for stock ComfyUI guidance.
+- **`custom_solver`:** Pick **`babul_spectral_sde`** for `1x`-speed 2nd-order multistep sampling with frequency-locked (`spectral_cutoff`) stochasticity—adds organic pores/hair/fabric without shifting pose or layout.
+- **Image `bypass` Button (`White Balance` & `Shadow & Clarity`):** Toggle **`BYPASS ON`** inside the node for zero-cost passthrough with a blinking warm yellow-white LED—keeps nodes solid and opaque instead of ComfyUI's transparent pink bypass overlay.
+
+---
+
+## Releases & Parameter Guides
+
+Full technical derivations, formulas, benchmarks, and parameter deep dives are documented per release (**[Latest Release](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/latest)**):
+
+| Version | Highlights & Deep-Dive Guides |
+| :---: | :--- |
+| **[v2.5.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0)** | **`BABUL KSampler (Advanced)`, Fractional Initial Noise & Blinking Bypass LED** — *Read the [v2.5.0 Math & Spectral Slope Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0): Parseval normalization $H(q) = (q^2 + 1)^{-\beta/4}$, why $+0.35$ unlocks volumetric depth while $+1.0$ breaks 128-ch Flow latents, `NestedTensor` handling, and multi-pass `leftover_noise` workflows.* |
+| **[v2.4.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0)** | **`babul_spectral_sde` Custom Solver (`1x` Speed, FFT Noise Shaping)** — *Read the [v2.4.0 Solver Deep Dive](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0#parameter-guide-custom_solver-settings-explained): how Flow AB2 / DPM-Solver++ 2M + `spectral_cutoff` locks coarse anatomy while injecting organic fine texture.* |
+| **[v2.3.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0)** | **`BABUL Shadow & Clarity` (`highlights` & Guided Filter)** — *Read the [v2.3.0 Tonemapping Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0): asymmetric backlit shadow lift, active `highlights` recovery, halo-free local contrast, and C¹ highlight shoulder protection—no `.pth` model required.* |
+| **[v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)** | **`BABUL White Balance` (Bradford LMS + OKLab)** — *Read the [v2.1.0 Color Science Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0): Mired/Duv chromatic adaptation, Rec.709 luminance lock, Gaussian skin-tone protection, and gamut-preserving vibrance.* |
+| **[v2.0.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0)** | **`BABUL KSampler (Mask)` & Dynamic Mask UI** — *Read the [v2.0.0 Masking Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0): latent inpainting for 4D images and 5D videos with dynamic `invert_mask` wiring.* |
+
+---
 
 ## Features
 
 - **`turbo_cfg1` Mode (for `cfg = 1.0` single-pass models):**
-  - **Band-Pass 2D FFT Boost (`turbo_fft_boost`):** Amplifies mid-to-high spatial frequencies in latent space while suppressing DC drift and Nyquist corner grid artifacts.
+  - **Band-Pass 2D FFT Boost (`turbo_fft_boost`):** Amplifies mid-to-high spatial frequencies in latent space while locking channel means to prevent DC drift and Nyquist corner artifacts.
   - **x0 Trajectory Extrapolation (`turbo_lookahead`):** Reduces first-order Euler lag using consecutive step `x0` differences.
-  - **Schedule Window (`active_sigma_max`):** Uses `sample_sigmas` progress so shifted Flow schedules (`shift=3/5`) and partial `denoise < 1.0` passes stay aligned.
+  - **Schedule Window (`active_sigma_max`):** Uses `sample_sigmas` progress so shifted Flow schedules (`shift = 3/5`) and partial `denoise < 1.0` passes stay aligned.
   - **Mid-Step Deterministic Entropy (`micro_noise`):** Injects zero-mean deterministic noise only in mid-steps (strictly disabled on the final step).
   - **Detail Sigma Shift (`detail_sigma_shift`):** Detail Daemon–style mid-step sigma and effective step amplitude adjustment (`0.00` = disabled).
 
@@ -47,53 +77,50 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
   - **Band-Pass 2D FFT Boost (`fft_detail_boost`) & Relative RMS Cap (`rms_ratio`):** Enhances detail bands safely (channel-wise for Flow models, global for EPS/V-Pred).
   - **Mean-Preserving RescaleCFG (`rescale_phi`):** Balances standard deviation in `denoised / x0` space around the channel mean to prevent brightness/color drift.
 
-- **`off` Mode:**
-  - Bypasses all patching and runs identically to ComfyUI's built-in `KSampler` for exact A/B comparisons.
+- **Default Stock Parity (`off` + `use_sampler_name` + `Gaussian`):**
+  - Bypasses all custom solvers, FFT shaping, and guidance patches, delegating directly to ComfyUI's stock `nodes.common_ksampler`.
 
-## Releases & Parameter Guides
+---
 
-Full changelogs, technical breakdowns, and parameter guides are maintained per release (**[Latest Release](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/latest)**):
+## Mask Conventions, Multimodal & Technical Notes
 
-| Version | Highlights & Full Guide |
-| :---: | :--- |
-| **[v2.5.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0)** | **`BABUL KSampler (Advanced)`** Fractional Initial Noise (`initial_noise`), & Image `bypass` LED — [Parameter Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0)
-| **[v2.4.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0)** | **`babul_spectral_sde` Custom Solver** (`1x` speed, FFT noise shaping) — [Parameter Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0#parameter-guide-custom_solver-settings-explained) |
-| **[v2.3.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0)** | **`BABUL Shadow & Clarity`** active `highlights` control & `highlight_protection` fix |
-| **[v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)** | **`BABUL White Balance`** (Bradford LMS + OKLab `vibrance` & `saturation`) |
-| **[v2.0.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0)** | **`BABUL KSampler (Mask)`** & dynamic `invert_mask` UI |
- 
-### Available Nodes
-- **`BABUL KSampler`:** Clean, mask-free sampler node (100% backward-compatible with existing workflows).
-- **`BABUL KSampler (Mask)`:** Adds an optional `mask` input for latent inpainting (supports both 4D images and 5D video latents) and a smart **`invert_mask`** toggle that dynamically appears only when a mask cable is connected.
+- **Image Latent Masks:** Accepts `[H, W]`, `[B, H, W]`, `[B, 1, H, W]`, `[B, H, W, 1]`, or 4D RGB/RGBA masks. White (`1.0`) denoises/edits; black (`0.0`) preserves.
+- **Video Latent Masks (5D):** Accepts `[H, W]`, `[B, H, W]`, `[T, H, W]`, `[B, 1, H, W]`, `[B, T, H, W]`, `[T, 1, H, W]` (single-video batch), or channel-first `[B, 1, T, H, W]`.
+- **Multimodal `NestedTensor` Latents:** Validated cleanly via `.unbind()`. `babul_math` and `babul_spectral_sde` are blocked on `NestedTensor` (`off` / `use_sampler_name` required), and non-`Gaussian` `initial_noise` logs a warning and falls back to standard `Gaussian` noise.
+- **Sampler Behavior:** `turbo_lookahead` and `ema_beta` are automatically disabled on multi-evaluation / adaptive samplers (`heun`, `dpm_2`, `dpmpp_2s_ancestral`, `dpmpp_sde`, `dpm_adaptive`, `restart`, etc.) while keeping all other features active.
+- **Minimum Steps for `turbo_cfg1`:** Because the first step preserves initial layout (`env = 0`) and the final step skips entropy/lookahead tails, `turbo_cfg1` requires at least **3–4+ steps** to have an effect.
+- **`detail_sigma_shift`:** Scales the model's `timestep`/`sigma` argument inside `model_function_wrapper` during mid-steps (`0.00` leaves the wrapper unattached).
+- **Upscaling:** Keep BABUL nodes modular—use `LatentUpscaleBy` or `VAEDecode -> ImageUpscaleWithModel -> VAEEncode` followed by a second pass (`denoise = 0.35–0.45` or `BABUL KSampler (Advanced)` with `add_noise = "disable"`).
 
-## Installation
+---
+
+## Recommended Settings by Style
+
+- **Photorealism & Typography (`MOSS-Image Turbo`, `Flux`, realistic `SDXL`):**
+  - **`initial_noise`:** `Gaussian` for strict fidelity, **`Organic Texture` (`+0.20`)** or **`Soft Cinematic` (`+0.35`)** for volumetric depth, **`Fine Detail` (`-0.50`)** for crisp surface textures.
+  - **`turbo_cfg1`:** `turbo_fft_boost = 1.05–1.08`, `turbo_lookahead = 0.06–0.08`, `active_sigma_max = 1.00`. For extra skin pores or fabric texture on overly smooth renders, try `micro_noise = 0.03–0.05` and `detail_sigma_shift = 0.04`.
+  - **`cfg_guided`:** Default presets work well (`ols_alpha = 0.50`, `orthogonal_eta = 0.50`, `fft_detail_boost = 1.15`, `rescale_phi = 0.35`).
+
+- **2D Anime, Cel-Shaded & Flat Vector Art:**
+  - Clean line-art and flat-shaded styles rely on uniform color fills—strong high-frequency boosting or noise injection can add unwanted grain near edges.
+  - **Recommended:** Keep `initial_noise = Gaussian`, `micro_noise = 0.00`, and `detail_sigma_shift = 0.00`, reduce `turbo_fft_boost` to `1.00–1.02` (or in `cfg_guided`, set `fft_detail_boost = 1.00–1.05` while keeping `orthogonal_eta = 0.60–0.75` and `rescale_phi = 0.25` to prevent oversaturation), **or simply leave `babul_math` set to `off`**.
+
+---
+
+## Installation & Updating
 
 Clone this repository into your `ComfyUI/custom_nodes` directory and restart ComfyUI:
 
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/babul2015/ComfyUI-BABUL-KSampler.git
-```
 
-*(No extra `pip` dependencies required.)*
+(No extra pip dependencies required.)
 
-### Installation / Update
-- **Git users:** Run `git pull` inside `ComfyUI/custom_nodes/ComfyUI-BABUL-KSampler` and restart ComfyUI (then hard-refresh your browser with `Ctrl + Shift + R` to load the new `web/` extension).
-- **Manual users:** Download the release zip below, extract it into `ComfyUI/custom_nodes/`, restart ComfyUI, and hard-refresh your browser.
+    Git users: Run git pull inside ComfyUI/custom_nodes/ComfyUI-BABUL-KSampler and restart ComfyUI (then hard-refresh your browser with Ctrl + Shift + R to reload web/babul_ksampler.js).
 
-## Technical Notes & Compatibility
+    Manual update (pre-v2.5.0 → v2.5.0+): Delete the legacy nodes.py file, extract the new files (ensuring the nodes/ directory is present), restart ComfyUI, and hard-refresh your browser (Ctrl + Shift + R).
 
-- **Minimum Steps for `turbo_cfg1`:** Because the first step preserves initial layout (`env = 0`) and the final step skips entropy/lookahead tails, `turbo_cfg1` requires at least **3–4+ steps** to have an effect.
-- **Sampler Behavior:** Step-to-step state (`turbo_lookahead` and `ema_beta`) tracks changes in `sigma`. Single-evaluation-per-step samplers (`euler`, `dpmpp_2m`, `lcm`, `er_sde`) map 1:1 to steps; multi-evaluation samplers (`heun`, `dpm_2`, `dpmpp_2s_ancestral`) will also treat intermediate evaluations as state transitions.
-- **`detail_sigma_shift`:** Scales the model's `timestep`/`sigma` argument inside `model_function_wrapper`, which shifts both conditioning sigma and effective step amplitude in mid-steps (`0.00` leaves the model wrapper unattached).
-- **Upscaling:** Keep `BabulKSampler` modular—use `LatentUpscaleBy` or `VAEDecode -> ImageUpscaleWithModel -> VAEEncode` followed by a second `BabulKSampler` (`denoise = 0.35–0.45`) for second-pass refinement.
+python -m compileall -q __init__.py nodes
+node --check web/babul_ksampler.js
 
-## Recommended Settings by Style
-
-- **Photorealism & Typography (`MOSS-Image Turbo`, `Flux`, realistic `SDXL`):**
-  - **`turbo_cfg1`:** `turbo_fft_boost = 1.05–1.08`, `turbo_lookahead = 0.06–0.08`, `active_sigma_max = 1.00`. For extra skin pores or fabric texture on overly smooth renders, try `micro_noise = 0.03–0.05` and `detail_sigma_shift = 0.04`.
-  - **`cfg_guided`:** Default presets work well (`ols_alpha = 0.50`, `orthogonal_eta = 0.50`, `fft_detail_boost = 1.15`, `rescale_phi = 0.35`).
-
-- **2D Anime, Cel-Shaded & Flat Vector Art:**
-  - Clean line-art and flat-shaded styles rely on smooth, uniform color fills—strong high-frequency boosting or noise injection can add unwanted grain near edges.
-  - **Recommended:** Keep `micro_noise = 0.00` and `detail_sigma_shift = 0.00`, reduce `turbo_fft_boost` to `1.00–1.02` (or in `cfg_guided`, set `fft_detail_boost = 1.00–1.05` while keeping `orthogonal_eta = 0.60–0.75` and `rescale_phi = 0.25` to prevent oversaturation), **or simply switch `babul_math` to `off`** for 100% built-in `KSampler` behavior.
