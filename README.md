@@ -53,6 +53,19 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) `KSampler` node designed to impr
 ## Releases & Parameter Guides
 
 Full changelogs, technical breakdowns, and parameter guides are maintained per release (**[Latest Release](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/latest)**):
+### `v2.5.0` — `BABUL KSampler (Advanced)`, Fractional Initial Noise (`initial_noise`), & Image `bypass` LED
+
+- **New Node — `BABUL KSampler (Advanced)`**: Multi-pass step-bounded sampler with `add_noise`, `noise_seed`, `start_at_step`, `end_at_step`, `return_with_leftover_noise`, optional `mask` / `invert_mask`, plus all BABUL `babul_math`, `custom_solver`, and `initial_noise` controls. With defaults (`babul_math = "off"`, `custom_solver = "use_sampler_name"`, `initial_noise = "Gaussian"`), delegates directly to ComfyUI's stock `nodes.common_ksampler`.
+- **Internal `bypass` Button (`BABUL White Balance` & `BABUL Shadow & Clarity`)**: Clean passthrough toggle with a custom blinking warm yellow-white LED inside the button (keeps the node solid and opaque instead of ComfyUI's transparent pink bypass overlay).
+- **Fractional Spectral Initial Noise (`initial_noise`)**: Single resolution-normalized 2D `rfft2` transfer function $H(q) = (q^2 + 1)^{-\beta / 4}$ ($q = \max(H, W)\sqrt{f_x^2 + f_y^2}$) with exact full-plane Parseval operator-variance normalization, calibrated via empirical Flow/UNet A/B testing. On `NestedTensor` multimodal latents, `babul_math` and `babul_spectral_sde` are disallowed (`off` / `use_sampler_name` required), and non-`Gaussian` `initial_noise` logs a warning and falls back to `Gaussian`.
+
+| `initial_noise` Option | Spectral Slope ($\beta$) | Character & When to Use |
+| :--- | :--- | :--- |
+| **`Gaussian`** *(default)* | `0.00` (bypasses FFT) | Standard ComfyUI starting noise; delegates directly to stock sampling. |
+| **`Organic Texture`** | `+0.20` | Subtle low-to-mid correlation for richer organic scene depth without breaking layout. |
+| **`Soft Cinematic`** | `+0.35` | Volumetric lighting feel, smooth tonal transitions, and multi-plane depth. |
+| **`Fine Detail`** | `-0.50` | Mild high-frequency emphasis for crisper water, fabric, and micro-surface detail while staying faithful to the base composition. |
+| **`Custom Spectral Slope`** | `-1.00` to `+0.60` (`spectral_slope`) | Continuous $\beta$ slider (`-0.60` to `+0.40` recommended; values above `+0.45` may alter composition on 128-ch Flow models). |
 
 | Version | Highlights & Full Guide |
 | :---: | :--- |
