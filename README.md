@@ -114,13 +114,16 @@ Clone this repository into your `ComfyUI/custom_nodes` directory and restart Com
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/babul2015/ComfyUI-BABUL-KSampler.git
+```
 
-(No extra pip dependencies required.)
+*(No extra `pip` dependencies required.)*
 
-    Git users: Run git pull inside ComfyUI/custom_nodes/ComfyUI-BABUL-KSampler and restart ComfyUI (then hard-refresh your browser with Ctrl + Shift + R to reload web/babul_ksampler.js).
+- **Git users:** Run `git pull` inside `ComfyUI/custom_nodes/ComfyUI-BABUL-KSampler` and restart ComfyUI (then hard-refresh your browser with `Ctrl + Shift + R` to reload `web/babul_ksampler.js`).
+- **Manual update (pre-v2.5.0 → v2.5.0+):** Delete the legacy `nodes.py` file, extract the new files (ensuring the `nodes/` directory is present), restart ComfyUI, and hard-refresh your browser (`Ctrl + Shift + R`).
 
-    Manual update (pre-v2.5.0 → v2.5.0+): Delete the legacy nodes.py file, extract the new files (ensuring the nodes/ directory is present), restart ComfyUI, and hard-refresh your browser (Ctrl + Shift + R).
+## Development Checks
 
+```bash
 python -m compileall -q __init__.py nodes
 node --check web/babul_ksampler.js
-
+```
