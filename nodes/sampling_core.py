@@ -115,12 +115,19 @@ _FIX_EMPTY_PARAMS = frozenset(inspect.signature(comfy.sample.fix_empty_latent_ch
 _LATENT_RATIO_KEYS = ("downscale_ratio_spacial", "downscale_ratio_temporal")
 
 
+def _is_oom_error(err: RuntimeError) -> bool:
+    oom_cls = getattr(torch, "OutOfMemoryError", ())
+    return (isinstance(err, oom_cls) if oom_cls else False) or "out of memory" in str(err).lower()
+
+
 # --------------------------------------------------------------------------- #
 # Fractional Spectral Initial Noise
 # --------------------------------------------------------------------------- #
-def _resolve_initial_noise_beta(initial_noise: Any) -> tuple[str, float]:
+def _resolve_initial_noise_beta(
+    initial_noise: Any, node_name: str = "BABUL KSampler"
+) -> tuple[str, float]:
     """Return ``(canonical_mode, beta)`` for the ``initial_noise`` DynamicCombo."""
-    mode, opts = _parse_combo(initial_noise, "initial_noise", "Gaussian")
+    mode, opts = _parse_combo(initial_noise, "initial_noise", "Gaussian", node_name=node_name)
     mode = _INITIAL_NOISE_ALIASES.get(mode, mode)
     if mode not in _INITIAL_NOISE_MODES:
         log.warning("Unknown initial_noise mode %r; falling back to Gaussian.", mode)
@@ -129,7 +136,7 @@ def _resolve_initial_noise_beta(initial_noise: Any) -> tuple[str, float]:
         beta = float(opts.get("spectral_slope", 0.0))
         if not math.isfinite(beta):
             raise ValueError(
-                f"BABUL KSampler: 'spectral_slope' must be finite, got {beta}."
+                f"{node_name}: 'spectral_slope' must be finite, got {beta}."
             )
         beta = max(_FRACTIONAL_SLOPE_MIN, min(_FRACTIONAL_SLOPE_MAX, beta))
         return mode, beta
@@ -151,7 +158,7 @@ def _fractional_spectral_mask(
     fx = torch.fft.rfftfreq(width, d=1.0, device=device, dtype=torch.float32).view(1, -1)
     max_dim = float(max(height, width))
     q_sq = (max_dim * max_dim) * (fy * fy + fx * fx)
-    transfer = torch.pow(q_sq + 1.0, -0.25 * beta)
+    transfer = torch.exp((-0.25 * beta) * torch.log1p(q_sq))
 
     weights = torch.full((width // 2 + 1,), 2.0, dtype=torch.float32, device=device)
     weights[0] = 1.0
@@ -214,7 +221,24 @@ def _prepare_babul_noise(
         )
         noise_fp32 = comfy.sample.prepare_noise(fp32_ref, seed_u64, batch_inds)
 
-    filtered_fp32 = _apply_fractional_noise(noise_fp32, beta)
+    # Keep randn deterministic on CPU, then execute 2D FFT on the latent's compute device.
+    target_device = latent_samples.device
+    if target_device.type != "cpu" and noise_fp32.device != target_device:
+        try:
+            gpu_noise = noise_fp32.to(device=target_device)
+            filtered_fp32 = _apply_fractional_noise(gpu_noise, beta)
+        except RuntimeError as err:
+            if _is_oom_error(err) and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            log.warning(
+                "Fractional noise FFT failed on %s (%s); computing FFT on CPU.",
+                target_device,
+                err,
+            )
+            filtered_fp32 = _apply_fractional_noise(noise_fp32, beta)
+    else:
+        filtered_fp32 = _apply_fractional_noise(noise_fp32, beta)
+
     return filtered_fp32 if filtered_fp32.dtype == orig_dtype else filtered_fp32.to(dtype=orig_dtype)
 
 
@@ -278,8 +302,16 @@ class _ScheduleTracker:
         return rem, rem <= _FALLBACK_LAST_STEP_REM, -1
 
 
+def _unshifted_rfft2_radius(h: int, w: int, device: torch.device) -> torch.Tensor:
+    """Compute normalized radial frequency grid matching unshifted ``rfft2`` layout."""
+    cy, cx = max(h // 2, 1), max(w // 2, 1)
+    ky = (torch.fft.fftfreq(h, d=1.0, device=device, dtype=torch.float32) * float(h)).view(-1, 1)
+    kx = (torch.fft.rfftfreq(w, d=1.0, device=device, dtype=torch.float32) * float(w)).view(1, -1)
+    return torch.sqrt((ky / cy).square_() + (kx / cx).square_())
+
+
 class _BandPass:
-    """Band-pass 2D FFT gain with a bounded LRU radial mask cache and CPU fallback."""
+    """Band-pass 2D rFFT2 gain with a bounded LRU radial mask cache and CPU fallback."""
 
     def __init__(self) -> None:
         self._cache: OrderedDict[tuple[int, int, str, float], torch.Tensor] = OrderedDict()
@@ -288,37 +320,36 @@ class _BandPass:
         key = (h, w, str(device), radius_start)
         mask = _lru_get(self._cache, key)
         if mask is None:
-            cy, cx = h // 2, w // 2
-            yy = torch.arange(h, device=device, dtype=torch.float32).view(-1, 1) - cy
-            xx = torch.arange(w, device=device, dtype=torch.float32).view(1, -1) - cx
-            radius = torch.sqrt((yy / max(cy, 1)) ** 2 + (xx / max(cx, 1)) ** 2)
+            radius = _unshifted_rfft2_radius(h, w, device)
             rise = torch.clamp((radius - radius_start) / _FFT_RISE_WIDTH, 0.0, 1.0)
             fall = torch.clamp((_FFT_FALL_TOP - radius) / _FFT_FALL_WIDTH, 0.0, 1.0)
-            mask = rise * fall
+            mask = rise.mul_(fall)
             _lru_put(self._cache, key, mask, _MAX_MASK_CACHE)
         return mask
 
     def _filter(self, tensor: torch.Tensor, boost: float, radius_start: float) -> torch.Tensor:
         h, w = tensor.shape[-2], tensor.shape[-1]
         gain = 1.0 + (boost - 1.0) * self._mask(h, w, tensor.device, radius_start)
-        freq = torch.fft.fftshift(torch.fft.fft2(tensor, norm="ortho"), dim=(-2, -1))
-        out = torch.fft.ifft2(torch.fft.ifftshift(freq * gain, dim=(-2, -1)), norm="ortho")
-        return out.real
+        freq = torch.fft.rfft2(tensor, dim=(-2, -1), norm="ortho")
+        return torch.fft.irfft2(freq * gain, s=(h, w), dim=(-2, -1), norm="ortho")
 
     def boost(self, tensor: torch.Tensor, boost: float, radius_start: float) -> torch.Tensor:
-        """Apply radial band-pass FFT amplification on the last two spatial dimensions."""
-        if abs(boost - 1.0) <= _EPS or tensor.ndim < 4:
+        """Apply radial band-pass 2D rFFT2 amplification on the last two spatial dimensions."""
+        if (
+            abs(boost - 1.0) <= _EPS
+            or tensor.ndim < 4
+            or tensor.shape[-2] < 2
+            or tensor.shape[-1] < 2
+        ):
             return tensor
         t_f32 = tensor if tensor.dtype == torch.float32 else tensor.float()
         try:
             return self._filter(t_f32, boost, radius_start)
         except RuntimeError as err:
-            oom_cls = getattr(torch, "OutOfMemoryError", ())
-            is_oom = (
-                isinstance(err, oom_cls) if oom_cls else False
-            ) or "out of memory" in str(err).lower()
-            if tensor.device.type == "cpu" or is_oom:
+            if tensor.device.type == "cpu":
                 raise
+            if _is_oom_error(err) and torch.cuda.is_available():
+                torch.cuda.empty_cache()
             log.warning(
                 "FFT detail filtering failed on %s (%s); retrying this operation on CPU.",
                 tensor.device,
@@ -334,7 +365,7 @@ def _shape_spectral_noise(
     cutoff: float,
     mask_cache: OrderedDict[tuple[int, int, str, float], torch.Tensor],
 ) -> torch.Tensor:
-    """High-pass shape SDE noise in 2D FFT space and normalize variance back to unit std.
+    """High-pass shape SDE noise in 2D rFFT2 space and normalize variance back to unit std.
 
     Suppresses low spatial frequencies (``radius <= cutoff``) so stochasticity adds fine
     skin/hair/fabric texture without shifting coarse pose, hands, or layout.
@@ -351,15 +382,12 @@ def _shape_spectral_noise(
         key = (h, w, str(t.device), round(cutoff, 4))
         hp_mask = _lru_get(mask_cache, key)
         if hp_mask is None:
-            cy, cx = h // 2, w // 2
-            yy = torch.arange(h, device=t.device, dtype=torch.float32).view(-1, 1) - cy
-            xx = torch.arange(w, device=t.device, dtype=torch.float32).view(1, -1) - cx
-            radius = torch.sqrt((yy / max(cy, 1)) ** 2 + (xx / max(cx, 1)) ** 2)
+            radius = _unshifted_rfft2_radius(h, w, t.device)
             hp_mask = torch.clamp((radius - cutoff) / _SOLVER_HP_RAMP, 0.0, 1.0)
             _lru_put(mask_cache, key, hp_mask, _MAX_MASK_CACHE)
 
-        freq = torch.fft.fftshift(torch.fft.fft2(t, norm="ortho"), dim=(-2, -1))
-        shaped = torch.fft.ifft2(torch.fft.ifftshift(freq * hp_mask, dim=(-2, -1)), norm="ortho").real
+        freq = torch.fft.rfft2(t, dim=(-2, -1), norm="ortho")
+        shaped = torch.fft.irfft2(freq * hp_mask, s=(h, w), dim=(-2, -1), norm="ortho")
         hp_std = shaped.std(dim=(-2, -1), keepdim=True, correction=0).clamp(min=_STD_EPS)
         return shaped / hp_std
 
@@ -367,12 +395,10 @@ def _shape_spectral_noise(
     try:
         out = _run_hp(t_f32)
     except RuntimeError as err:
-        oom_cls = getattr(torch, "OutOfMemoryError", ())
-        is_oom = (
-            isinstance(err, oom_cls) if oom_cls else False
-        ) or "out of memory" in str(err).lower()
-        if xi.device.type == "cpu" or is_oom:
+        if xi.device.type == "cpu":
             raise
+        if _is_oom_error(err) and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         log.warning("Spectral noise shaping failed on %s (%s); falling back to CPU.", xi.device, err)
         out = _run_hp(t_f32.cpu()).to(device=xi.device, dtype=torch.float32)
 
@@ -395,6 +421,7 @@ def sample_babul_spectral_sde(
     eta_end: float = 0.15,
     s_noise: float = 1.00,
     is_flow: bool = False,
+    seed: Optional[int] = None,
 ) -> torch.Tensor:
     """Single-eval-per-step 2nd-order multistep + frequency-shaped windowed SDE solver.
 
@@ -404,7 +431,8 @@ def sample_babul_spectral_sde(
     """
     extra_args = {} if extra_args is None else extra_args
     if noise_sampler is None:
-        noise_sampler = k_diffusion_sampling.default_noise_sampler(x, seed=extra_args.get("seed"))
+        effective_seed = seed if seed is not None else extra_args.get("seed")
+        noise_sampler = k_diffusion_sampling.default_noise_sampler(x, seed=effective_seed)
 
     s_in = x.new_ones([x.shape[0]])
     num_steps = max(len(sigmas) - 1, 0)
@@ -646,6 +674,7 @@ class _BabulGuidance:
 
         d = denoised if denoised.dtype == torch.float32 else denoised.float()
 
+        # Capture x0 trajectory even before active_max so prev_x0 is ready on the first active step.
         use_history = self.history_ok and abs(lookahead) > _EPS
         if use_history:
             if self.cur_x0 is None or self.cur_x0.shape != d.shape:
@@ -727,6 +756,7 @@ class _BabulGuidance:
             alpha_opt = torch.clamp(dot / norm_sq, min=_OLS_ALPHA_MIN, max=_OLS_ALPHA_MAX)
             alpha = (1.0 - ols_alpha) + ols_alpha * alpha_opt
             u_eff = x_in - alpha * n_u
+            del x_in, n_c, n_u, dot, norm_sq
         else:
             u_eff = u
 
@@ -749,6 +779,7 @@ class _BabulGuidance:
             c_unit = c / (torch.linalg.vector_norm(c, dim=global_dims, keepdim=True) + _NORM_EPS)
             parallel = (diff_fb * c_unit).sum(dim=global_dims, keepdim=True) * c_unit
             diff_proj = (diff_fb - parallel) + eta * parallel
+            del c_unit, parallel
         else:
             diff_proj = diff_fb
 
@@ -764,26 +795,24 @@ class _BabulGuidance:
             diff_proj = diff_proj * torch.minimum(
                 torch.ones_like(d_rms), rms_ratio * c_rms / (d_rms + _NORM_EPS)
             )
+            del c_rms, d_rms
 
         out = u_eff + s * diff_proj
+        del diff_proj
 
-        if noise > 1e-5:
-            out = self._micro_noise(
-                out,
-                c.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS),
-                rem,
-                is_last,
-                noise,
-                cur_sigma,
-            )
+        c_std: Optional[torch.Tensor] = None
+        if noise > 1e-5 or rescale_phi > 0.0:
+            c_std = c.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
 
-        if rescale_phi > 0.0:
-            ro_pos = c.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
+        if noise > 1e-5 and c_std is not None:
+            out = self._micro_noise(out, c_std, rem, is_last, noise, cur_sigma)
+
+        if rescale_phi > 0.0 and c_std is not None:
             ro_cfg = out.std(dim=norm_dims, keepdim=True, correction=0).clamp(min=_STD_EPS)
-            ratio = torch.clamp(ro_pos / ro_cfg, min=_RESCALE_RATIO_MIN, max=_RESCALE_RATIO_MAX)
+            ratio = torch.clamp(c_std / ro_cfg, min=_RESCALE_RATIO_MIN, max=_RESCALE_RATIO_MAX)
             mu = out.mean(dim=norm_dims, keepdim=True)
             rescaled = (out - mu) * ratio + mu
-            out = rescale_phi * rescaled + (1.0 - rescale_phi) * out
+            out = torch.lerp(out, rescaled, rescale_phi)
 
         return self._finish(denoised, out)
 
@@ -791,41 +820,50 @@ class _BabulGuidance:
 # --------------------------------------------------------------------------- #
 # Parsing, validation, masking & patching
 # --------------------------------------------------------------------------- #
-def _parse_combo(value: Any, key: str, default: str) -> tuple[str, dict[str, Any]]:
+def _parse_combo(
+    value: Any, key: str, default: str, node_name: str = "BABUL KSampler"
+) -> tuple[str, dict[str, Any]]:
     """Parse DynamicCombo value into ``(selected_key, options_dict)``."""
     if value is None:
         return default, {}
     if isinstance(value, str):
         return value, {}
     if not isinstance(value, dict):
-        raise ValueError(f"BABUL KSampler: '{key}' must be a DynamicCombo mapping or mode string.")
+        raise ValueError(f"{node_name}: '{key}' must be a DynamicCombo mapping or mode string.")
+    if key not in value:
+        log.warning(
+            "%s: DynamicCombo '%s' missing expected key; keys present: %s",
+            node_name,
+            key,
+            list(value.keys()),
+        )
     selected = value.get(key, default)
     if not isinstance(selected, str):
-        raise ValueError(f"BABUL KSampler: '{key}' mode must be a string.")
+        raise ValueError(f"{node_name}: '{key}' mode must be a string.")
     return selected, value
 
 
-def _validate_latent_samples(samples: Any) -> bool:
+def _validate_latent_samples(samples: Any, node_name: str = "BABUL KSampler") -> bool:
     """Validate plain Tensor or ComfyUI NestedTensor latent samples; return ``is_nested``."""
     if getattr(samples, "is_nested", False):
         if not hasattr(samples, "unbind"):
             raise ValueError(
-                "BABUL KSampler: NestedTensor 'latent_image[\"samples\"]' must support unbind()."
+                f"{node_name}: NestedTensor 'latent_image[\"samples\"]' must support unbind()."
             )
         tensors = list(samples.unbind())
         if not tensors:
             raise ValueError(
-                "BABUL KSampler: NestedTensor 'latent_image[\"samples\"]' cannot be empty."
+                f"{node_name}: NestedTensor 'latent_image[\"samples\"]' cannot be empty."
             )
         for idx, tensor in enumerate(tensors):
             if not torch.is_tensor(tensor) or tensor.ndim < 3 or tensor.shape[0] == 0:
                 raise ValueError(
-                    f"BABUL KSampler: NestedTensor stream [{idx}] must be a non-empty >=3D tensor."
+                    f"{node_name}: NestedTensor stream [{idx}] must be a non-empty >=3D tensor."
                 )
         return True
 
     if not torch.is_tensor(samples) or samples.ndim < 3 or samples.shape[0] == 0:
-        raise ValueError("BABUL KSampler: 'latent_image[\"samples\"]' must be a non-empty tensor.")
+        raise ValueError(f"{node_name}: 'latent_image[\"samples\"]' must be a non-empty tensor.")
     return False
 
 
@@ -840,7 +878,7 @@ def _prepare_latent_with_mask(
         raise ValueError(f"{node_name}: 'latent_image' must contain 'samples'.")
 
     raw_samples = latent_image["samples"]
-    is_nested = _validate_latent_samples(raw_samples)
+    is_nested = _validate_latent_samples(raw_samples, node_name=node_name)
     if mask is None:
         return latent_image
 
@@ -858,9 +896,8 @@ def _prepare_latent_with_mask(
             f"{node_name}: masked latent samples must be a 4D image or 5D video tensor."
         )
 
-    m = mask.to(device=samples.device, dtype=torch.float32)
-    if not torch.isfinite(m).all():
-        raise ValueError(f"{node_name}: 'mask' contains NaN or Inf values.")
+    target_hw = (samples.shape[-2], samples.shape[-1])
+    m = mask
 
     if samples.ndim == 5:
         batch_size = samples.shape[0]
@@ -881,7 +918,7 @@ def _prepare_latent_with_mask(
             else:
                 m = m.unsqueeze(0).unsqueeze(0)
         elif m.ndim == 4:
-            if m.shape[-1] in (1, 3, 4) and _is_channels_last_4d(m):
+            if m.shape[-1] in (1, 3, 4) and _is_channels_last_4d(m, target_hw=target_hw):
                 m = m.permute(0, 3, 1, 2)[:, :1, :, :].unsqueeze(2)
             elif batch_size == 1 and m.shape[0] > 1 and m.shape[1] == 1:
                 m = m.permute(1, 0, 2, 3).unsqueeze(0)
@@ -915,19 +952,23 @@ def _prepare_latent_with_mask(
         elif m.ndim == 3:
             m = m.unsqueeze(1)
         elif m.ndim == 4:
-            if _is_channels_last_4d(m):
-                m = m.permute(0, 3, 1, 2)
-            if m.shape[1] != 1:
+            if _is_channels_last_4d(m, target_hw=target_hw):
+                m = m.permute(0, 3, 1, 2)[:, :1, :, :]
+            elif m.shape[1] != 1:
                 m = m[:, :1, :, :]
         else:
             raise ValueError(f"{node_name}: image latents accept 2D, 3D, or 4D masks.")
 
-    m = m.clamp(0.0, 1.0)
+    m = m.to(device=samples.device, dtype=torch.float32)
+    if not torch.isfinite(m).all():
+        raise ValueError(f"{node_name}: 'mask' contains NaN or Inf values.")
+
+    m = torch.clamp(m, 0.0, 1.0)
     if invert_mask:
         m = 1.0 - m
 
     latent = latent_image.copy()
-    latent["noise_mask"] = m
+    latent["noise_mask"] = m.contiguous()
     return latent
 
 
@@ -942,33 +983,34 @@ def _validate_sampler_inputs(
     negative: Any,
     latent_image: Any,
     denoise: float,
+    node_name: str = "BABUL KSampler",
 ) -> tuple[int, float, bool]:
     """Validate sampler inputs and return ``(seed_64bit, denoise_clamped, is_nested)``."""
     if model is None:
-        raise ValueError("BABUL KSampler: 'model' input cannot be None.")
+        raise ValueError(f"{node_name}: 'model' input cannot be None.")
     if positive is None or negative is None:
         raise ValueError(
-            "BABUL KSampler: 'positive' and 'negative' conditioning inputs are required."
+            f"{node_name}: 'positive' and 'negative' conditioning inputs are required."
         )
     if not isinstance(latent_image, dict) or "samples" not in latent_image:
         raise ValueError(
-            "BABUL KSampler: 'latent_image' must be a latent dict containing 'samples'."
+            f"{node_name}: 'latent_image' must be a latent dict containing 'samples'."
         )
 
-    is_nested = _validate_latent_samples(latent_image["samples"])
+    is_nested = _validate_latent_samples(latent_image["samples"], node_name=node_name)
 
     if int(steps) < 1:
-        raise ValueError(f"BABUL KSampler: 'steps' must be >= 1, got {steps}.")
+        raise ValueError(f"{node_name}: 'steps' must be >= 1, got {steps}.")
     if not math.isfinite(float(cfg)) or float(cfg) < 0.0:
-        raise ValueError(f"BABUL KSampler: 'cfg' must be finite and >= 0.0, got {cfg}.")
+        raise ValueError(f"{node_name}: 'cfg' must be finite and >= 0.0, got {cfg}.")
     if sampler_name not in comfy.samplers.KSampler.SAMPLERS:
-        raise ValueError(f"BABUL KSampler: unknown sampler_name '{sampler_name}'.")
+        raise ValueError(f"{node_name}: unknown sampler_name '{sampler_name}'.")
     if scheduler not in comfy.samplers.KSampler.SCHEDULERS:
-        raise ValueError(f"BABUL KSampler: unknown scheduler '{scheduler}'.")
+        raise ValueError(f"{node_name}: unknown scheduler '{scheduler}'.")
 
     denoise_f = float(denoise)
     if not math.isfinite(denoise_f):
-        raise ValueError(f"BABUL KSampler: 'denoise' must be finite, got {denoise}.")
+        raise ValueError(f"{node_name}: 'denoise' must be finite, got {denoise}.")
     denoise_clamped = max(0.0, min(1.0, denoise_f))
     if denoise_clamped != denoise_f:
         log.warning("denoise=%s clamped to [0.0, 1.0] -> %s.", denoise, denoise_clamped)
@@ -1100,20 +1142,25 @@ def _patch_babul_math(
 
     m = model.clone()
 
+    has_upstream_post_cfg = bool(
+        m.model_options.get("sampler_post_cfg_function")
+        or "sampler_cfg_function" in m.model_options
+    )
     if mode == "cfg_guided":
         if cfg_is_one:
             log.warning(
                 "cfg_guided with cfg=1.0: ComfyUI skips the uncond pass, so only the FFT "
                 "detail boost is active (OLS/EMA/orthogonal/RMS/rescale need cfg != 1)."
             )
-        if (
-            m.model_options.get("sampler_post_cfg_function")
-            or "sampler_cfg_function" in m.model_options
-        ):
+        if has_upstream_post_cfg:
             log.warning(
                 "cfg_guided recomputes the CFG result and overrides CFG patches applied "
                 "upstream (PerpNeg, CFGNorm, SLG, ...). Remove them or use 'off'."
             )
+    elif has_upstream_post_cfg:
+        log.warning(
+            "turbo_cfg1 overrides upstream post-CFG / CFG patches (PerpNeg, CFGNorm, SLG, ...)."
+        )
 
     shift = opts.get("detail_sigma_shift", 0.0)
     if abs(shift) > 1e-5:
@@ -1416,6 +1463,20 @@ def _without_ratio_keys(latent_image: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _unwrap_ksampler_output(out: Any, node_name: str = "BABUL KSampler") -> dict[str, Any]:
+    """Safely extract the LATENT dictionary from ``nodes.common_ksampler`` return values."""
+    if isinstance(out, tuple):
+        if len(out) == 0:
+            raise RuntimeError(f"{node_name}: common_ksampler returned an empty tuple.")
+        out = out[0]
+    if not isinstance(out, dict) or "samples" not in out:
+        raise RuntimeError(
+            f"{node_name}: common_ksampler returned unexpected type {type(out).__name__}; "
+            "expected a LATENT dictionary."
+        )
+    return out
+
+
 def _run_stock_sampler_with_noise(
     patched_model: Any,
     seed_u64: int,
@@ -1535,6 +1596,7 @@ def _run_custom_spectral_solver(
             "eta_end": float(solver_opts.get("eta_end", 0.15)),
             "s_noise": float(solver_opts.get("s_noise", 1.00)),
             "is_flow": is_flow,
+            "seed": seed_u64,
         },
     )
 
@@ -1557,21 +1619,28 @@ def _run_custom_spectral_solver(
     return out
 
 
-def _check_output_samples(out_samples: Any) -> None:
+def _check_output_samples(out_samples: Any, node_name: str = "BABUL KSampler") -> None:
     if getattr(out_samples, "is_nested", False) and hasattr(out_samples, "unbind"):
         for idx, tensor in enumerate(out_samples.unbind()):
             if torch.is_tensor(tensor) and not torch.isfinite(tensor).all():
-                log.warning("Output NestedTensor stream [%d] contains NaN or Inf values.", idx)
+                log.warning(
+                    "%s: Output NestedTensor stream [%d] contains NaN or Inf values.",
+                    node_name,
+                    idx,
+                )
         return
 
     if torch.is_tensor(out_samples):
         if not torch.isfinite(out_samples).all():
-            log.warning("Output latent contains NaN or Inf values.")
+            log.warning("%s: Output latent contains NaN or Inf values.", node_name)
         elif (
             out_samples.numel() > 1
             and float(out_samples.float().std(correction=0).item()) < _STD_EPS
         ):
-            log.warning("Output latent has near-zero variance (possible empty/flat result).")
+            log.warning(
+                "%s: Output latent has near-zero variance (possible empty/flat result).",
+                node_name,
+            )
 
 
 def _run_sampler(
@@ -1592,29 +1661,34 @@ def _run_sampler(
     start_step: Optional[int] = None,
     last_step: Optional[int] = None,
     force_full_denoise: bool = False,
+    node_name: str = "BABUL KSampler",
 ) -> dict[str, Any]:
     seed_u64, denoise_clamped, is_nested = _validate_sampler_inputs(
-        model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, denoise
+        model, seed, steps, cfg, sampler_name, scheduler, positive, negative,
+        latent_image, denoise, node_name=node_name,
     )
-    math_mode, _ = _parse_combo(babul_math, "babul_math", "off")
-    solver_mode, solver_opts = _parse_combo(custom_solver, "custom_solver", "use_sampler_name")
+    math_mode, _ = _parse_combo(babul_math, "babul_math", "off", node_name=node_name)
+    solver_mode, solver_opts = _parse_combo(
+        custom_solver, "custom_solver", "use_sampler_name", node_name=node_name
+    )
     if solver_mode not in ("use_sampler_name", "babul_spectral_sde"):
         log.warning("Unknown custom_solver %r; falling back to sampler_name.", solver_mode)
         solver_mode = "use_sampler_name"
 
-    noise_mode, beta = _resolve_initial_noise_beta(initial_noise)
+    noise_mode, beta = _resolve_initial_noise_beta(initial_noise, node_name=node_name)
 
     if is_nested:
         if math_mode != "off" or solver_mode != "use_sampler_name":
             raise ValueError(
-                "BABUL KSampler: 'babul_math' and 'babul_spectral_sde' do not support "
+                f"{node_name}: 'babul_math' and 'babul_spectral_sde' do not support "
                 "NestedTensor multimodal latents. Set babul_math='off' and "
                 "custom_solver='use_sampler_name'."
             )
         if not disable_noise and abs(beta) > _SIGMA_EPS:
             log.warning(
-                "BABUL KSampler: initial_noise=%r (beta=%s) is not supported on NestedTensor "
+                "%s: initial_noise=%r (beta=%s) is not supported on NestedTensor "
                 "multimodal latents; falling back to standard Gaussian noise.",
+                node_name,
                 noise_mode,
                 beta,
             )
@@ -1631,12 +1705,13 @@ def _run_sampler(
             start_step=start_step, last_step=last_step, force_full_denoise=force_full_denoise,
         )
     elif disable_noise or abs(beta) <= _SIGMA_EPS:
-        out = nodes.common_ksampler(
+        raw_out = nodes.common_ksampler(
             patched, seed_u64, steps, cfg, sampler_name, scheduler,
             positive, negative, latent_image, denoise=denoise_clamped,
             disable_noise=disable_noise, start_step=start_step,
             last_step=last_step, force_full_denoise=force_full_denoise,
-        )[0]
+        )
+        out = _unwrap_ksampler_output(raw_out, node_name=node_name)
     else:
         out = _run_stock_sampler_with_noise(
             patched, seed_u64, steps, cfg, sampler_name, scheduler,
@@ -1646,5 +1721,5 @@ def _run_sampler(
         )
 
     if isinstance(out, dict) and "samples" in out:
-        _check_output_samples(out["samples"])
+        _check_output_samples(out["samples"], node_name=node_name)
     return out
