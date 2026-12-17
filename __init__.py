@@ -33,7 +33,7 @@ except ImportError as exc:
 # Served at /extensions/<this-folder>/ ; contains babul_ksampler.js (mask & bypass LED UI).
 WEB_DIRECTORY = "./web"
 
-__version__ = "2.5.0"
+__version__ = "3.0.0"
 __author__ = "babul2015"
 __license__ = "MIT"
 __all__ = ["WEB_DIRECTORY", "comfy_entrypoint", "__version__", "__author__", "__license__"]
