@@ -13,6 +13,7 @@ from .sampling_core import (
     _prepare_latent_with_mask,
     _run_sampler,
     _sampler_inputs,
+    _validate_latent_samples,
     _validate_widget_inputs,
 )
 
@@ -31,7 +32,7 @@ class BabulKSamplerMask(io.ComfyNode):
                 "BABUL KSampler with optional latent inpainting mask support, Fractional "
                 "Spectral Initial Noise, and custom Spectral Flow/RES-SDE solver. Denoises "
                 "only the masked area (white=1.0) and preserves the rest untouched; invert_mask "
-                "is shown only while a mask is connected."
+                "is shown only while a mask is connected (ignored when mask is disconnected)."
             ),
             inputs=_sampler_inputs(with_mask=True),
             outputs=[io.Latent.Output(display_name="LATENT")],
@@ -49,7 +50,7 @@ class BabulKSamplerMask(io.ComfyNode):
         mask: Optional[torch.Tensor],
         invert_mask: bool,
     ) -> dict[str, Any]:
-        """Attach a ComfyUI-compatible image or video noise mask to a latent."""
+        """Bind node name and delegate mask attachment to sampling_core._prepare_latent_with_mask."""
         return _prepare_latent_with_mask(
             latent_image, mask, invert_mask, "BABUL KSampler (Mask)"
         )
@@ -67,17 +68,35 @@ class BabulKSamplerMask(io.ComfyNode):
         negative: Any,
         latent_image: dict[str, Any],
         denoise: float,
-        babul_math: Any,
+        babul_math: Any = None,
         mask: Optional[torch.Tensor] = None,
         invert_mask: bool = False,
         custom_solver: Any = None,
         initial_noise: Any = None,
     ) -> io.NodeOutput:
-        """Prepare optional latent mask and run BABUL sampling."""
+        """Attach optional mask (no-op when mask is None) and run BABUL sampling."""
         latent = cls._prepare_latent_with_mask(latent_image, mask, bool(invert_mask))
         out = _run_sampler(
-            model, seed, steps, cfg, sampler_name, scheduler,
-            positive, negative, latent, denoise, babul_math,
-            custom_solver, initial_noise,
+            model=model,
+            seed=seed,
+            steps=steps,
+            cfg=cfg,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            positive=positive,
+            negative=negative,
+            latent_image=latent,
+            denoise=denoise,
+            babul_math=babul_math,
+            custom_solver=custom_solver,
+            initial_noise=initial_noise,
+            node_name="BABUL KSampler (Mask)",
         )
+
+        if not isinstance(out, dict) or "samples" not in out:
+            raise RuntimeError(
+                f"{cls.__name__}: sampler core returned an invalid LATENT payload."
+            )
+        _validate_latent_samples(out["samples"], node_name="BABUL KSampler (Mask)")
+
         return io.NodeOutput(out)
