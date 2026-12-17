@@ -30,7 +30,6 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typo
 <p align="center"><img width="1728" height="2304" alt="Gemini_Generated_Image" src="https://github.com/user-attachments/assets/814f3de9-1d2b-4537-8dc1-5b9a491b7b10" /></p>
 <p align="center"><img width="1728" height="2304" alt="Gemini_Generated_Image_bdb361f1973e57ca" src="https://github.com/user-attachments/assets/8ceb69a9-c529-4ba0-a051-db8b36034aa0" /></p>
 
-
 ---
 
 ## Quick Decision Guide — What Should I Pick?
@@ -44,6 +43,8 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typo
 | **`Soft Cinematic`** | `+0.35` | Encourages volumetric light feel, multi-plane depth, and smooth tonal transitions. |
 | **`Fine Detail`** | `-0.50` | Shifts energy gently toward higher spatial frequencies for crisper water ripples, fabric, and micro-surface detail while staying faithful to the base composition. |
 | **`Custom Spectral Slope`** | `-1.00` to `+0.60` | Continuous $\beta$ slider (`-0.60` to `+0.40` recommended; values above `+0.45` may alter composition on 128-ch Flow models). |
+| <p align="center"><img width="1728" height="2304" alt="Gemini_Generated_Image_cae3633f16c41ca7" src="https://github.com/user-attachments/assets/e6dd8637-8dae-4208-8129-ecb782b1a83b" />
+</p> |
 
 ### 2. Core Modules & LED Controls at a Glance
 - **`babul_math`:** Pick **`turbo_cfg1`** for `cfg = 1.0` single-pass models (`MOSS-Image Turbo`, `Flux` Turbo/Schnell); pick **`cfg_guided`** for `cfg > 1.0` models (`SDXL`, `SD1.5`, `SD3.5`); leave **`off`** for stock ComfyUI guidance.
