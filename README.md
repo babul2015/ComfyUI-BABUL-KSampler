@@ -23,8 +23,8 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typo
 | **BABUL KSampler** | `BABUL/sampling` | V3 KSampler with `initial_noise`, `1x`-speed `babul_spectral_sde` solver, and `turbo_cfg1` / `cfg_guided` post-CFG math. Default settings delegate directly to stock `common_ksampler`. |
 | **BABUL KSampler (Mask)** | `BABUL/sampling` | Same sampling engine with optional latent `mask` and dynamic `invert_mask` toggle (4D image & 5D video latents). |
 | **BABUL KSampler (Advanced)** | `BABUL/sampling` | Multi-pass step-bounded sampler (`add_noise`, `start_at_step`, `end_at_step`, `return_with_leftover_noise`), optional `mask`, and full BABUL solver/spectral controls. |
-| **BABUL White Balance** | `BABUL/image` | Post-VAE Bradford LMS white balance, perceptual OKLab vibrance/saturation with Gaussian skin protection, optional mask, and internal blinking-LED `bypass` button. |
-| **BABUL Shadow & Clarity** | `BABUL/image` | Post-VAE Guided-Filter backlit shadow recovery, active `highlights`, halo-free clarity (dehaze), shadow denoise, optional mask, and internal blinking-LED `bypass` button. |
+| **BABUL DI Master Grade** | `BABUL/image` | *(Formerly `BABUL White Balance`)* Post-VAE Bradford LMS chromatic adaptation, OKLab vibrance/saturation with Gaussian skin protection, built-in analytical 3D Chebyshev DI Master Grade LUT toggle (no `.cube` file), optional mask, and internal `BYPASS` LED button. |
+| **BABUL Shadow & Clarity** | `BABUL/image` | Post-VAE Guided-Filter backlit shadow recovery (with collapsible `SHADOW RECOVERY` LED toggle), active `highlights`, halo-free clarity (dehaze), shadow denoise, optional mask, and internal `BYPASS` LED button. |
 
 ---
 
@@ -40,10 +40,14 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typo
 | **`Fine Detail`** | `-0.50` | Shifts energy gently toward higher spatial frequencies for crisper water ripples, fabric, and micro-surface detail while staying faithful to the base composition. |
 | **`Custom Spectral Slope`** | `-1.00` to `+0.60` | Continuous $\beta$ slider (`-0.60` to `+0.40` recommended; values above `+0.45` may alter composition on 128-ch Flow models). |
 
-### 2. Core Modules at a Glance
+### 2. Core Modules & LED Controls at a Glance
 - **`babul_math`:** Pick **`turbo_cfg1`** for `cfg = 1.0` single-pass models (`MOSS-Image Turbo`, `Flux` Turbo/Schnell); pick **`cfg_guided`** for `cfg > 1.0` models (`SDXL`, `SD1.5`, `SD3.5`); leave **`off`** for stock ComfyUI guidance.
 - **`custom_solver`:** Pick **`babul_spectral_sde`** for `1x`-speed 2nd-order multistep sampling with frequency-locked (`spectral_cutoff`) stochasticity—adds organic pores/hair/fabric without shifting pose or layout.
-- **Image `bypass` Button (`White Balance` & `Shadow & Clarity`):** Toggle **`BYPASS ON`** inside the node for zero-cost passthrough with a blinking warm yellow-white LED—keeps nodes solid and opaque instead of ComfyUI's transparent pink bypass overlay.
+- **Image Node LED Controls (`BABUL DI Master Grade` & `BABUL Shadow & Clarity`):**
+  - LEDs blink **only when an active state affects the output** (`OFF` indicators stay steady with zero background canvas redraws):
+  - **`BYPASS ON / OFF`:** Blinking warm yellow-white LED when bypassed (zero-cost passthrough keeping the node solid and opaque instead of ComfyUI's transparent pink overlay); pauses sub-LED blinking while bypassed.
+  - **`DI MASTER GRADE ON / OFF`:** Applies the closed-form 8th-degree 3D Chebyshev polynomial color grade directly in pure PyTorch (blinking green when `ON`, steady red when `OFF`).
+  - **`SHADOW RECOVERY ON / OFF`:** Toggles backlit shadow lifting and dynamically collapses/expands the `shadow_recovery` slider (blinking blue when `ON`, steady red when `OFF`).
 
 ---
 
@@ -53,10 +57,10 @@ Full technical derivations, formulas, benchmarks, and parameter deep dives are d
 
 | Version | Highlights & Deep-Dive Guides |
 | :---: | :--- |
-| **[v2.5.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0)** | **`BABUL KSampler (Advanced)`, Fractional Initial Noise & Blinking Bypass LED** — *Read the [v2.5.0 Math & Spectral Slope Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0): Parseval normalization $H(q) = (q^2 + 1)^{-\beta/4}$, why $+0.35$ unlocks volumetric depth while $+1.0$ breaks 128-ch Flow latents, `NestedTensor` handling, and multi-pass `leftover_noise` workflows.* |
+| **[v2.5.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0)** | **`BABUL KSampler (Advanced)`, Fractional Initial Noise, `BABUL DI Master Grade` & Smart LED Controls** — *Read the [v2.5.0 Math & Spectral Slope Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.5.0): Parseval normalization $H(q) = (q^2 + 1)^{-\beta/4}$, why $+0.35$ unlocks volumetric depth while $+1.0$ breaks 128-ch Flow latents, pure-PyTorch 3D Chebyshev DI grading, `NestedTensor` handling, and multi-pass `leftover_noise` workflows.* |
 | **[v2.4.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0)** | **`babul_spectral_sde` Custom Solver (`1x` Speed, FFT Noise Shaping)** — *Read the [v2.4.0 Solver Deep Dive](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.4.0#parameter-guide-custom_solver-settings-explained): how Flow AB2 / DPM-Solver++ 2M + `spectral_cutoff` locks coarse anatomy while injecting organic fine texture.* |
 | **[v2.3.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0)** | **`BABUL Shadow & Clarity` (`highlights` & Guided Filter)** — *Read the [v2.3.0 Tonemapping Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.3.0): asymmetric backlit shadow lift, active `highlights` recovery, halo-free local contrast, and C¹ highlight shoulder protection—no `.pth` model required.* |
-| **[v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)** | **`BABUL White Balance` (Bradford LMS + OKLab)** — *Read the [v2.1.0 Color Science Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0): Mired/Duv chromatic adaptation, Rec.709 luminance lock, Gaussian skin-tone protection, and gamut-preserving vibrance.* |
+| **[v2.1.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0)** | **`BABUL White Balance` (Bradford LMS + OKLab)** — *Read the [v2.1.0 Color Science Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.1.0): Mired/Duv chromatic adaptation, Rec.709 luminance lock, Gaussian skin-tone protection, and gamut-preserving vibrance (evolved into `BABUL DI Master Grade` in `v2.5.0`).* |
 | **[v2.0.0](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0)** | **`BABUL KSampler (Mask)` & Dynamic Mask UI** — *Read the [v2.0.0 Masking Guide](https://github.com/babul2015/ComfyUI-BABUL-KSampler/releases/tag/v2.0.0): latent inpainting for 4D images and 5D videos with dynamic `invert_mask` wiring.* |
 
 ---
@@ -64,7 +68,7 @@ Full technical derivations, formulas, benchmarks, and parameter deep dives are d
 ## Features
 
 - **`turbo_cfg1` Mode (for `cfg = 1.0` single-pass models):**
-  - **Band-Pass 2D FFT Boost (`turbo_fft_boost`):** Amplifies mid-to-high spatial frequencies in latent space while locking channel means to prevent DC drift and Nyquist corner artifacts.
+  - **Band-Pass 2D rFFT2 Boost (`turbo_fft_boost`):** Amplifies mid-to-high spatial frequencies in latent space while locking channel means to prevent DC drift and Nyquist corner artifacts.
   - **x0 Trajectory Extrapolation (`turbo_lookahead`):** Reduces first-order Euler lag using consecutive step `x0` differences.
   - **Schedule Window (`active_sigma_max`):** Uses `sample_sigmas` progress so shifted Flow schedules (`shift = 3/5`) and partial `denoise < 1.0` passes stay aligned.
   - **Mid-Step Deterministic Entropy (`micro_noise`):** Injects zero-mean deterministic noise only in mid-steps (strictly disabled on the final step).
@@ -74,7 +78,7 @@ Full technical derivations, formulas, benchmarks, and parameter deep dives are d
   - **Noise-Space OLS Scaling (`ols_alpha`):** Least-squares alignment of `uncond` scaling in `x - denoised` noise/velocity space.
   - **Step-Windowed Normalized EMA (`ema_beta`):** Smooths step-to-step guidance jitter; linearly tapers from 25% to 5% remaining steps and disables below 5% to preserve crisp final details.
   - **Orthogonal Projection (`orthogonal_eta`):** Dampens parallel guidance components that cause oversaturation while keeping structural/detail directions intact.
-  - **Band-Pass 2D FFT Boost (`fft_detail_boost`) & Relative RMS Cap (`rms_ratio`):** Enhances detail bands safely (channel-wise for Flow models, global for EPS/V-Pred).
+  - **Band-Pass 2D rFFT2 Boost (`fft_detail_boost`) & Relative RMS Cap (`rms_ratio`):** Enhances detail bands safely (channel-wise for Flow models, global for EPS/V-Pred).
   - **Mean-Preserving RescaleCFG (`rescale_phi`):** Balances standard deviation in `denoised / x0` space around the channel mean to prevent brightness/color drift.
 
 - **Default Stock Parity (`off` + `use_sampler_name` + `Gaussian`):**
