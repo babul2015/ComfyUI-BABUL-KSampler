@@ -1,7 +1,7 @@
 [project]
 name = "ComfyUI-BABUL-KSampler"
 version = "2.5.0"
-description = "Enhanced ComfyUI V3 KSampler suite (KSampler, Mask, Advanced, Fractional Spectral Initial Noise, 1x Spectral Flow/RES-SDE solver, post-CFG detail math), Bradford/OKLab White Balance, and Guided-Filter Shadow & Clarity nodes."
+description = "Enhanced ComfyUI V3 KSampler suite (KSampler, Mask, Advanced, Fractional Spectral Initial Noise, 1x Spectral Flow/RES-SDE solver, post-CFG detail math), Bradford/OKLab DI Master Grade, and Guided-Filter Shadow & Clarity nodes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
