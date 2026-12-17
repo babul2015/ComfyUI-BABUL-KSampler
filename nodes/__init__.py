@@ -5,7 +5,7 @@
 import importlib
 from typing import Any
 
-__version__ = "2.5.0"
+__version__ = "3.0.0"
 __author__ = "babul2015"
 __license__ = "MIT"
 
