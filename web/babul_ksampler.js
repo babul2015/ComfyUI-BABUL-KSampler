@@ -5,11 +5,13 @@ const MASK_TARGET_NODE_IDS = new Set([
     "BabulKSamplerAdvanced",
     "BabulDIMasterGrade",
     "BabulShadowClarity",
+	"BabulLightingMastering",
 ]);
 
 const BYPASS_NODE_IDS = new Set([
     "BabulDIMasterGrade",
     "BabulShadowClarity",
+	"BabulLightingMastering",
 ]);
 
 const DI_GRADE_NODE_IDS = new Set([
