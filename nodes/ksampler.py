@@ -7,7 +7,12 @@ from typing import Any, Union
 from comfy_api.latest import io
 
 from .common import CATEGORY_SAMPLING
-from .sampling_core import _run_sampler, _sampler_inputs, _validate_widget_inputs
+from .sampling_core import (
+    _run_sampler,
+    _sampler_inputs,
+    _validate_latent_samples,
+    _validate_widget_inputs,
+)
 
 
 class BabulKSampler(io.ComfyNode):
@@ -49,14 +54,32 @@ class BabulKSampler(io.ComfyNode):
         negative: Any,
         latent_image: dict[str, Any],
         denoise: float,
-        babul_math: Any,
+        babul_math: Any = None,
         custom_solver: Any = None,
         initial_noise: Any = None,
     ) -> io.NodeOutput:
         """Run sampling with optional BABUL initial noise, solver, and guidance patches."""
         out = _run_sampler(
-            model, seed, steps, cfg, sampler_name, scheduler,
-            positive, negative, latent_image, denoise, babul_math,
-            custom_solver, initial_noise,
+            model=model,
+            seed=seed,
+            steps=steps,
+            cfg=cfg,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            positive=positive,
+            negative=negative,
+            latent_image=latent_image,
+            denoise=denoise,
+            babul_math=babul_math,
+            custom_solver=custom_solver,
+            initial_noise=initial_noise,
+            node_name="BABUL KSampler",
         )
+
+        if not isinstance(out, dict) or "samples" not in out:
+            raise RuntimeError(
+                f"{cls.__name__}: sampler core returned an invalid LATENT payload."
+            )
+        _validate_latent_samples(out["samples"], node_name="BABUL KSampler")
+
         return io.NodeOutput(out)
