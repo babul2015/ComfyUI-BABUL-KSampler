@@ -25,6 +25,8 @@ from .common import (
     log,
 )
 
+# Approximate perceptual gamma (exact sRGB is piecewise 2.4). Using the same exponent
+# forward and backward guarantees exact endpoint roundtrips at 0.0 and 1.0.
 _SC_GAMMA = 2.2
 _SC_Y_EPS = 1e-7
 _SC_Y_OUT_MAX = 1.50
@@ -63,6 +65,7 @@ _SC_PEAK_HIGHLIGHT_MARGIN = 0.30
 class BabulShadowClarity(io.ComfyNode):
     """Pure mathematical backlit shadow recovery, highlights, halo-free clarity, and denoise node."""
 
+    # Keep in sync with define_schema() input min/max bounds.
     _PARAM_RANGES = (
         ("shadow_recovery", 0.0, 1.0),
         ("highlights", -1.0, 1.0),
@@ -86,13 +89,6 @@ class BabulShadowClarity(io.ComfyNode):
             ),
             inputs=[
                 io.Image.Input("image"),
-                io.Float.Input(
-                    "shadow_recovery", default=0.45, min=0.00, max=1.00, step=0.05,
-                    tooltip=(
-                        "Asymmetric backlit shadow lift; anchors pure blacks and bright skies "
-                        "while lifting dark subjects (0 = off)."
-                    ),
-                ),
                 io.Float.Input(
                     "highlights", default=0.00, min=-1.00, max=1.00, step=0.05,
                     tooltip=(
@@ -118,8 +114,11 @@ class BabulShadowClarity(io.ComfyNode):
                 io.Float.Input(
                     "highlight_protection", default=0.85, min=0.00, max=1.00, step=0.05,
                     tooltip=(
-                        "Clipping guard above 0.85 linear RGB: rolls clarity/detail overshoots "
-                        "smoothly into [0, 1] instead of hard-clipping flat white (0 = hard clip)."
+                        "Clipping guard above 0.85 linear RGB: rolls positive clarity, detail, "
+                        "shadow lift, or positive highlight overshoots smoothly into [0, 1] "
+                        "instead of hard-clipping flat white. Only active when at least one of "
+                        "shadow_recovery, detail_enhance, positive clarity, or positive "
+                        "highlights is non-zero (0 = hard clip)."
                     ),
                 ),
                 io.Mask.Input(
@@ -132,6 +131,21 @@ class BabulShadowClarity(io.ComfyNode):
                 io.Boolean.Input(
                     "invert_mask", default=False, optional=True,
                     tooltip="Invert the connected mask (shown only while a mask is connected).",
+                ),
+                io.Boolean.Input(
+                    "shadow_recovery_enabled", default=True, optional=True,
+                    tooltip=(
+                        "Enable or disable asymmetric backlit shadow recovery. When OFF, "
+                        "shadow_recovery acts as 0 while other controls remain active."
+                    ),
+                ),
+                io.Float.Input(
+                    "shadow_recovery", default=0.45, min=0.00, max=1.00, step=0.05,
+                    optional=True,
+                    tooltip=(
+                        "Asymmetric backlit shadow lift; anchors pure blacks and bright skies "
+                        "while lifting dark subjects (shown while SHADOW RECOVERY is ON; 0 = off)."
+                    ),
                 ),
                 io.Boolean.Input(
                     "bypass", default=False, optional=True,
@@ -161,20 +175,23 @@ class BabulShadowClarity(io.ComfyNode):
 
     @classmethod
     def _guided_filter(cls, guide: torch.Tensor, radius: int, eps: float) -> torch.Tensor:
-        mean_i = cls._box_filter(guide, radius)
-        mean_ii = cls._box_filter(guide * guide, radius)
+        # Self-guided filter (I == p == guide): edge-preserving smoothing.
+        # Batching (guide, guide^2) and (a, b) along dim=1 halves padding and pool launches.
+        stats = cls._box_filter(torch.cat([guide, guide.square()], dim=1), radius)
+        mean_i = stats[:, 0:1]
+        mean_ii = stats[:, 1:2]
         var_i = (mean_ii - mean_i * mean_i).clamp(min=0.0)
         a = var_i / (var_i + eps)
         b = mean_i - a * mean_i
-        mean_a = cls._box_filter(a, radius)
-        mean_b = cls._box_filter(b, radius)
+        coeffs = cls._box_filter(torch.cat([a, b], dim=1), radius)
+        mean_a = coeffs[:, 0:1]
+        mean_b = coeffs[:, 1:2]
         return (mean_a * guide + mean_b).clamp(0.0, 1.0)
 
     @classmethod
     def execute(
         cls,
         image: torch.Tensor,
-        shadow_recovery: float,
         highlights: float,
         clarity: float,
         detail_enhance: float,
@@ -182,16 +199,40 @@ class BabulShadowClarity(io.ComfyNode):
         highlight_protection: float,
         mask: Optional[torch.Tensor] = None,
         invert_mask: bool = False,
+        shadow_recovery_enabled: bool = True,
+        shadow_recovery: float = 0.45,
         bypass: bool = False,
     ) -> io.NodeOutput:
-        """Apply Guided Filter shadow recovery, active highlights, clarity, and micro-detail."""
+        """Apply Guided Filter shadow recovery, active highlights, clarity, and micro-detail.
+
+        Contract:
+        - ``bypass=True`` or all active tone/detail/denoise controls within ``_EPS`` of zero
+          returns ``image`` untouched without allocating working buffers.
+        - ``shadow_recovery_enabled=False`` forces effective ``shadow_recovery`` to ``0.0``
+          while preserving the stored widget value and other active controls.
+        - Processing runs in linear Rec.709 RGB with perceptual gamma decomposition; optional
+          masks blend linearly between processed and original linear RGB while preserving alpha.
+        - ``highlight_protection`` engages only when positive overshoot controls are active.
+        """
         if bypass:
             return io.NodeOutput(image)
 
-        if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] == 0 or image.shape[-1] < 3:
+        if (
+            not torch.is_tensor(image)
+            or image.ndim != 4
+            or image.shape[0] == 0
+            or image.shape[1] == 0
+            or image.shape[2] == 0
+            or image.shape[-1] < 3
+        ):
             raise ValueError(
-                "BABUL Shadow & Clarity: 'image' must be a non-empty [B, H, W, C] tensor with C >= 3."
+                "BABUL Shadow & Clarity: 'image' must be a non-empty [B, H, W, C] tensor "
+                "with C >= 3."
             )
+
+        if shadow_recovery is None:
+            shadow_recovery = 0.45
+
         _validate_exec_ranges(
             cls._PARAM_RANGES,
             {
@@ -205,8 +246,10 @@ class BabulShadowClarity(io.ComfyNode):
             "BABUL Shadow & Clarity",
         )
 
+        active_shadow_recovery = shadow_recovery if shadow_recovery_enabled else 0.0
+
         if (
-            abs(shadow_recovery) < _EPS
+            abs(active_shadow_recovery) < _EPS
             and abs(highlights) < _EPS
             and abs(clarity) < _EPS
             and abs(detail_enhance) < _EPS
@@ -243,49 +286,68 @@ class BabulShadowClarity(io.ComfyNode):
                 + _REC709_G * lin_orig[..., 1:2]
                 + _REC709_B * lin_orig[..., 2:3]
             ).clamp(min=0.0)
-            y_perc = torch.pow(y_lin.clamp(min=_SC_Y_EPS), 1.0 / _SC_GAMMA).permute(0, 3, 1, 2)
+            y_perc = torch.pow(
+                y_lin.clamp(min=_SC_Y_EPS), 1.0 / _SC_GAMMA
+            ).permute(0, 3, 1, 2)
 
-            base_micro = cls._guided_filter(y_perc, r_micro, eps=_SC_GUIDED_EPS_MICRO)
+            need_micro = shadow_denoise > _EPS or detail_enhance > _EPS
+            need_macro = (
+                active_shadow_recovery > _EPS
+                or abs(highlights) >= _EPS
+                or abs(clarity) >= _EPS
+            )
+
             y_clean = y_perc
-            if shadow_denoise > _EPS:
-                w_dn = shadow_denoise * ((1.0 - y_perc).clamp(0.0, 1.0) ** _SC_DENOISE_POW)
-                y_clean = y_perc * (1.0 - w_dn) + base_micro * w_dn
+            base_micro: Optional[torch.Tensor] = None
+            if need_micro:
+                base_micro = cls._guided_filter(y_perc, r_micro, eps=_SC_GUIDED_EPS_MICRO)
+                if shadow_denoise > _EPS:
+                    w_dn = shadow_denoise * ((1.0 - y_perc).clamp(0.0, 1.0) ** _SC_DENOISE_POW)
+                    y_clean = y_perc * (1.0 - w_dn) + base_micro * w_dn
 
-            base_macro = cls._guided_filter(y_clean, r_macro, eps=_SC_GUIDED_EPS_MACRO)
-            d_macro = y_clean - base_macro
-            d_micro = y_clean - base_micro
+            base_macro: Optional[torch.Tensor] = None
+            if need_macro:
+                base_macro = cls._guided_filter(y_clean, r_macro, eps=_SC_GUIDED_EPS_MACRO)
+                d_macro = y_clean - base_macro
 
-            lift = 0.0
-            if shadow_recovery > _EPS:
-                alpha = shadow_recovery * _SC_SHADOW_LIFT_GAIN
-                lift = (
-                    alpha
-                    * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_SHADOW_HIGH_POW)
-                    * (base_macro.clamp(min=_SC_Y_EPS) ** _SC_SHADOW_LOW_POW)
-                )
+                lift: Union[float, torch.Tensor] = 0.0
+                if active_shadow_recovery > _EPS:
+                    alpha = active_shadow_recovery * _SC_SHADOW_LIFT_GAIN
+                    lift = (
+                        alpha
+                        * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_SHADOW_HIGH_POW)
+                        * (base_macro.clamp(min=_SC_Y_EPS) ** _SC_SHADOW_LOW_POW)
+                    )
 
-            hl_delta = 0.0
-            if highlights < -_EPS:
-                pull = -highlights
-                hl_delta = -(
-                    pull
-                    * _SC_HL_PULL_GAIN
-                    * (base_macro ** _SC_HL_PULL_POW)
-                    * (1.0 - _SC_HL_PULL_TAPER * base_macro)
-                )
-            elif highlights > _EPS:
-                push = highlights
-                hl_delta = (
-                    push
-                    * _SC_HL_PUSH_GAIN
-                    * (base_macro ** _SC_HL_PUSH_POW)
-                    * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_HL_PUSH_SOFT_POW)
-                )
+                hl_delta: Union[float, torch.Tensor] = 0.0
+                if highlights < -_EPS:
+                    pull = -highlights
+                    hl_delta = -(
+                        pull
+                        * _SC_HL_PULL_GAIN
+                        * (base_macro ** _SC_HL_PULL_POW)
+                        * (1.0 - _SC_HL_PULL_TAPER * base_macro)
+                    )
+                elif highlights > _EPS:
+                    push = highlights
+                    hl_delta = (
+                        push
+                        * _SC_HL_PUSH_GAIN
+                        * (base_macro ** _SC_HL_PUSH_POW)
+                        * ((1.0 - base_macro).clamp(0.0, 1.0) ** _SC_HL_PUSH_SOFT_POW)
+                    )
 
-            base_out = (base_macro + lift + hl_delta).clamp(0.0, 1.0)
+                base_out = (base_macro + lift + hl_delta).clamp(0.0, 1.0)
+                y_out = base_out + (1.0 + clarity * _SC_CLARITY_GAIN) * d_macro
+            else:
+                # When shadow_recovery, highlights, and clarity are inactive, base_macro cancels:
+                # base_macro + 1.0 * (y_clean - base_macro) == y_clean.
+                y_out = y_clean
 
-            y_out = base_out + (1.0 + clarity * _SC_CLARITY_GAIN) * d_macro
-            if detail_enhance > _EPS:
+            if detail_enhance > _EPS and base_micro is not None:
+                # d_micro equals (y_perc - base_micro) * (1 - w_dn), attenuating detail in
+                # denoised shadows before applying the luminance detail gate.
+                d_micro = y_clean - base_micro
                 detail_gate = torch.clamp(
                     (y_clean - _SC_DETAIL_GATE_MIN) / _SC_DETAIL_GATE_SPAN, 0.0, 1.0
                 )
@@ -299,25 +361,29 @@ class BabulShadowClarity(io.ComfyNode):
             )
             lin_out = lin_orig * gain_y
 
-            if shadow_recovery > _EPS:
+            if active_shadow_recovery > _EPS and base_macro is not None:
                 y_actual = y_lin * gain_y
                 lift_mask = (
                     (1.0 - base_macro.permute(0, 2, 3, 1)).clamp(0.0, 1.0) ** _SC_CHROMA_COMP_POW
                 )
-                sat_comp = 1.0 + _SC_CHROMA_COMP_GAIN * shadow_recovery * lift_mask
+                sat_comp = 1.0 + _SC_CHROMA_COMP_GAIN * active_shadow_recovery * lift_mask
                 lin_out = (y_actual + (lin_out - y_actual) * sat_comp).clamp(min=0.0)
 
             hard = lin_out.clamp(0.0, 1.0)
             if highlight_protection > _EPS:
+                # Negative clarity softens and never produces highlight overshoot.
                 peak = (
                     1.0
                     + max(0.0, clarity) * _SC_PEAK_CLARITY_MARGIN
                     + detail_enhance * _SC_PEAK_DETAIL_MARGIN
-                    + shadow_recovery * _SC_PEAK_SHADOW_MARGIN
+                    + active_shadow_recovery * _SC_PEAK_SHADOW_MARGIN
                     + max(0.0, highlights) * _SC_PEAK_HIGHLIGHT_MARGIN
                 )
-                soft = _soft_shoulder(lin_out, _HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
-                lin_out = (1.0 - highlight_protection) * hard + highlight_protection * soft
+                if peak > 1.0 + _EPS:
+                    soft = _soft_shoulder(lin_out, _HIGHLIGHT_KNEE, peak).clamp(0.0, 1.0)
+                    lin_out = (1.0 - highlight_protection) * hard + highlight_protection * soft
+                else:
+                    lin_out = hard
             else:
                 lin_out = hard
 
