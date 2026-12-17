@@ -28,6 +28,8 @@ An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typo
 | **BABUL DI Master Grade** | `BABUL/image` | *(Formerly `BABUL White Balance`)* Post-VAE Bradford LMS chromatic adaptation, OKLab vibrance/saturation with Gaussian skin protection, built-in analytical 3D Chebyshev DI Master Grade LUT toggle (no `.cube` file), optional mask, and internal `BYPASS` LED button. |
 | **BABUL Shadow & Clarity** | `BABUL/image` | Post-VAE Guided-Filter backlit shadow recovery (with collapsible `SHADOW RECOVERY` LED toggle), active `highlights`, halo-free clarity (dehaze), shadow denoise, optional mask, and internal `BYPASS` LED button. |
 <p align="center"><img width="1728" height="2304" alt="Gemini_Generated_Image" src="https://github.com/user-attachments/assets/814f3de9-1d2b-4537-8dc1-5b9a491b7b10" /></p>
+<p align="center"><img width="1728" height="2304" alt="Gemini_Generated_Image_bdb361f1973e57ca" src="https://github.com/user-attachments/assets/8ceb69a9-c529-4ba0-a051-db8b36034aa0" /></p>
+
 
 ---
 
