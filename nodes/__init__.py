@@ -15,6 +15,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "BabulKSamplerAdvanced": (".ksampler_advanced", "BabulKSamplerAdvanced"),
     "BabulDIMasterGrade": (".di_master_grade", "BabulDIMasterGrade"),
     "BabulShadowClarity": (".shadow_clarity", "BabulShadowClarity"),
+    "BabulLightingMastering": (".lighting_mastering", "BabulLightingMastering"),
+    "BabulVAEDecodeBridge": (".vae_bridge", "BabulVAEDecodeBridge"),
     "sample_babul_spectral_sde": (".sampling_core", "sample_babul_spectral_sde"),
     "clear_babul_caches": (".common", "clear_babul_caches"),
 }
