@@ -1,7 +1,7 @@
 # ComfyUI-BABUL-KSampler
 
 An enhanced **ComfyUI V3** (`comfy_api.latest`) node suite built to improve typography accuracy, micro-texture sharpness, atmospheric depth, VAE highlight headroom, and tonal/color stability across **CFG=1.0 Turbo/Flow** models (`MOSS-Image Turbo`, `Flux`, etc.) and **CFG>1.0** guided models (`SDXL`, `SD1.5`, `Pony`, `SD3.5`, video latents)—with **zero external `pip` dependencies**.
-<p align="center"><img width="2688" height="1512" alt="Gemini_Generated_Image_2e956c45bf1b7d55" src="https://github.com/user-attachments/assets/4886eed6-e060-4cf3-827b-9489477ac57b" /></p>
+<p align="center"><img width="2688" height="1512" alt="ComfyUI-BABUL-Nodes" src="https://github.com/user-attachments/assets/4886eed6-e060-4cf3-827b-9489477ac57b" /></p>
 
 
 ## Visual Comparison (MOSS-Image Turbo · CFG 1.0, 12 Steps)
